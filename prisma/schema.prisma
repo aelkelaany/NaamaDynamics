@@ -1,0 +1,362 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model MinistrySystem {
+  id             String           @id @default(cuid())
+  code           String           @unique // GENERAL, ANAAM, HASAD, ZIRAIE, LABOR, LANDS, WATER
+  nameAr         String
+  nameEn         String           @default("")
+  description    String           @default("")
+  icon           String           @default("Layers")
+  settings       String           @default("{}") // JSON: defaultSla, requestPrefix, notifications
+  isActive       Boolean          @default(true)
+  sortOrder      Int              @default(0)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  subGroups      SystemSubGroup[]
+  services       Service[]
+  lookupTables   LookupTable[]
+  employeeGroups EmployeeGroup[]
+}
+
+model SystemSubGroup {
+  id        String         @id @default(cuid())
+  systemId  String
+  system    MinistrySystem @relation(fields: [systemId], references: [id], onDelete: Cascade)
+  code      String
+  nameAr    String
+  nameEn    String         @default("")
+  sortOrder Int            @default(0)
+  isActive  Boolean        @default(true)
+  services  Service[]
+
+  @@unique([systemId, code])
+}
+
+model EmployeeGroup {
+  id          String          @id @default(cuid())
+  code        String          @unique // e.g. SYSTEM_ADMIN, ANAAM_LICENSING_REVIEWERS
+  nameAr      String
+  nameEn      String          @default("")
+  scope       String          @default("ALL_BRANCHES") // ALL_BRANCHES | BRANCH | DEPARTMENT
+  systemId    String?
+  system      MinistrySystem? @relation(fields: [systemId], references: [id], onDelete: SetNull)
+  isActive    Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  members     GroupMember[]
+  stageActors StageActor[]
+}
+
+model GroupMember {
+  id          String        @id @default(cuid())
+  groupId     String
+  group       EmployeeGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  username    String
+  displayName String        @default("")
+  isActive    Boolean       @default(true)
+  createdAt   DateTime      @default(now())
+
+  @@unique([groupId, username])
+}
+
+model Workflow {
+  id          String          @id @default(cuid())
+  code        String          @unique // e.g. StandardRequestWorkflow
+  nameAr      String
+  nameEn      String          @default("")
+  description String          @default("")
+  isDefault   Boolean         @default(false)
+  isActive    Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  stages      WorkflowStage[]
+  services    Service[]
+}
+
+model WorkflowStage {
+  id                   String            @id @default(cuid())
+  workflowId           String
+  workflow             Workflow          @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  order                Int               @default(1)
+  code                 String            // e.g. SubmittedNew, TechnicalProcessing
+  nameAr               String
+  nameEn               String            @default("")
+  actorType            String            @default("EMPLOYEE_GROUP") // APPLICANT | EMPLOYEE_GROUP | WSO2
+  statusName           String            @default("")
+  isStart              Boolean           @default(false)
+  isEnd                Boolean           @default(false)
+  allowApplicantCancel Boolean           @default(false)
+  isActive             Boolean           @default(true)
+  wso2ConnectorId      String?
+  wso2EndpointPath     String?
+  wso2RequestTemplate  String?
+  wso2ResponseMapping  String?
+  stageFormSchema      String            @default("[]") // JSON array of StageFormField for employee task forms
+  notifications        String            @default("[]") // JSON array of StageNotificationRule
+  beneficiaryStatus    String            @default("UNDER_REVIEW") // UNDER_REVIEW | RETURNED_TO_BENEFICIARY | AWAITING_PAYMENT | COMPLETED
+  transitions          StageTransition[]
+  actors               StageActor[]
+
+  @@unique([workflowId, code])
+}
+
+model StageTransition {
+  id              String        @id @default(cuid())
+  fromStageId     String
+  fromStage       WorkflowStage @relation(fields: [fromStageId], references: [id], onDelete: Cascade)
+  order           Int           @default(1)
+  actionCode      String        // APPROVE | RETURN | HOLD | REJECT | CUSTOM
+  actionNameAr    String        // e.g. قبول الطلب, إرجاع لمقدم الطلب, تعليق مؤقت, رفض الطلب
+  actionColor     String        @default("green") // green | amber | slate | red | indigo
+  toStageCode     String
+  toStageNameAr   String        @default("")
+  requiresComment Boolean       @default(false)
+  allowedGroupIds String        @default("[]") // JSON array of EmployeeGroup.id; empty = inherits stage permissions
+  isActive        Boolean       @default(true)
+}
+
+model StageActor {
+  id      String        @id @default(cuid())
+  stageId String
+  stage   WorkflowStage @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  groupId String
+  group   EmployeeGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([stageId, groupId])
+}
+
+model WorkflowDictItem {
+  id       String  @id @default(cuid())
+  dictType String  // STAGE | ACTION | STATUS
+  code     String
+  nameAr   String
+  nameEn   String  @default("")
+  color    String  @default("green")
+  isActive Boolean @default(true)
+
+  @@unique([dictType, code])
+}
+
+model Service {
+  id                  String           @id @default(cuid())
+  code                String           @unique
+  name                String
+  nameEn              String           @default("")
+  description         String
+  overview            String
+  processingMechanism String
+  beneficiaryTypes    String           // JSON array: ["INDIVIDUAL", "BUSINESS", "GOVERNMENT"]
+  tags                String           // JSON array of strings
+  slaDuration         String           @default("3-5 أيام")
+  responseTime        String           @default("فوري")
+  fees                String           @default("مجاناً")
+  launchDate          String           @default("1448/06/01")
+  requiredDocs        String           // JSON array of strings
+  terms               String           // JSON array of strings
+  formSchema          String           // JSON array of FormStep
+  workflowSteps       String           // Legacy/fallback sequential steps JSON
+  workflowId          String?
+  workflow            Workflow?        @relation(fields: [workflowId], references: [id], onDelete: SetNull)
+  systemId            String?
+  system              MinistrySystem?  @relation(fields: [systemId], references: [id], onDelete: SetNull)
+  subGroupId          String?
+  subGroup            SystemSubGroup?  @relation(fields: [subGroupId], references: [id], onDelete: SetNull)
+  // Service-card setup fields (وثيقة تحليل نظام إدارة الخدمات – إضافة خدمة جديدة)
+  parentServiceId     String           @default("") // الخدمة الرئيسية (Service.id)
+  sectorName          String           @default("") // اسم القطاع
+  classification      String           @default("") // التصنيف
+  descriptionEn       String           @default("") // الوصف المختصر بالإنجليزية
+  overviewEn          String           @default("") // الوصف التفصيلي بالإنجليزية
+  isActive            Boolean          @default(true) // فعال
+  isBeta              Boolean          @default(false) // نسخة تجريبية
+  isCustom            Boolean          @default(false) // مخصصة
+  isLicensing         Boolean          @default(false) // تراخيص
+  isSeasonal          Boolean          @default(false) // موسمية
+  isExternal          Boolean          @default(false) // خارجي
+  isNaamaApp          Boolean          @default(false) // تطبيق نما
+  isMobileOnly        Boolean          @default(false) // جوال فقط
+  isSeparateApp       Boolean          @default(false) // تطبيق منفصل
+  isTawakkalna        Boolean          @default(false) // توكلنا
+  isWhatsapp          Boolean          @default(false) // واتساب
+  prodRequestUrlAr    String           @default("") // رابط طلب الخدمة بالعربية – البيئة الفعلية
+  prodRequestUrlEn    String           @default("") // رابط طلب الخدمة بالإنجليزية – البيئة الفعلية
+  prodPublished       Boolean          @default(false) // النشر – البيئة الفعلية (تاريخ النشر في launchDate)
+  testRequestUrlAr    String           @default("") // رابط طلب الخدمة بالعربية – البيئة الاختبارية
+  testRequestUrlEn    String           @default("") // رابط طلب الخدمة بالإنجليزية – البيئة الاختبارية
+  testPublishDate     String           @default("") // تاريخ النشر – البيئة الاختبارية
+  testPublished       Boolean          @default(false) // النشر – البيئة الاختبارية
+  videoUrls           String           @default("[]") // JSON array: روابط فيديو وصف الخدمة
+  userGuideUrlAr      String           @default("") // دليل الاستخدام بالعربية
+  userGuideUrlEn      String           @default("") // دليل الاستخدام بالإنجليزية
+  tagsEn              String           @default("[]") // JSON array: علامات الخدمة بالإنجليزية
+  serviceLanguage     String           @default("") // لغة الخدمة
+  beneficiarySubTypes String           @default("") // التفريعات الفرعية لأنواع المستفيدين (مفصولة بفواصل)
+  serviceSteps        String           @default("[]") // JSON array of {descriptionAr, descriptionEn, sortOrder, isActive}
+  attachments         String           @default("[]") // JSON array of {descriptionAr, descriptionEn, sortOrder, isActive, isRequired}
+  faqs                String           @default("[]") // JSON array of {questionAr, answerAr, questionEn, answerEn, target, sortOrder, isActive}
+  issueCertificate    Boolean          @default(true) // Whether approving this service issues a printable PDF+QR certificate
+  eligibilityRules    String           @default("{}") // JSON: ServiceEligibilityConfig (general rules + prerequisite services + ISIC/age/nationality params)
+  status              String           @default("PUBLISHED") // DRAFT | PUBLISHED
+  version             Int              @default(1)
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  requests            ServiceRequest[]
+}
+
+model Wso2Connector {
+  id              String   @id @default(cuid())
+  name            String
+  description     String
+  baseUrl         String   @default("INTERNAL_MOCK")
+  endpointPath    String
+  httpMethod      String   @default("POST")
+  authType        String   @default("OAUTH2") // OAUTH2 | API_KEY | NONE
+  authConfig      String   @default("{}") // JSON
+  requestTemplate String   @default("{}") // JSON template with {{var}}
+  responseMapping String   @default("[]") // JSON array of { sourcePath, targetKey, label }
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model ServiceRequest {
+  id                  String       @id @default(cuid())
+  requestNumber       String       @unique
+  serviceId           String
+  service             Service      @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  serviceName         String
+  serviceVersion      Int          @default(1)
+  systemId            String?
+  applicantName       String
+  applicantNationalId String
+  applicantType       String       // INDIVIDUAL | BUSINESS | GOVERNMENT
+  applicantEmail      String
+  applicantPhone      String
+  applicantOrgName    String?
+  applicantCrNumber   String?
+  applicantAddress    String?
+  termsAcceptedAt     DateTime     @default(now())
+  formData            String       @default("{}") // JSON object of field values
+  formSchemaSnapshot  String       @default("[]") // JSON array of FormStep
+  workflowSnapshot    String       @default("[]") // JSON array of WorkflowStepDef or State-Machine stages
+  integrationOutputs  String       @default("{}") // JSON object of WSO2 outputs
+  stageFormData       String       @default("{}") // JSON map of stageCode -> StageFormSubmission
+  assignedToUser      String?      // Optional dynamic employee assignment from previous stage
+  currentStepIndex    Int          @default(0)
+  currentStageCode    String?
+  currentStageName    String?
+  status              String       @default("IN_PROGRESS") // DRAFT | IN_PROGRESS | RETURNED_FOR_EDIT | ON_HOLD | INTEGRATION_FAILED | COMPLETED | REJECTED
+  beneficiaryStatus   String       @default("UNDER_REVIEW") // DRAFT | UNDER_REVIEW | RETURNED_TO_BENEFICIARY | AWAITING_PAYMENT | COMPLETED
+  returnReason        String?
+  finalOutcomeLabel   String?      // مقبول | مرفوض | مغلق
+  finalDecisionMessage String?     // Final approver message shown ONLY when COMPLETED
+  paymentAmount       Float?       // Fee amount specified by Admin when sending for payment
+  paymentInvoiceNo    String?      // Generated SADAD invoice number
+  paymentStatus       String?      // UNPAID | PAID
+  paymentRef          String?      // Payment gateway / WSO2 verification reference
+  paidAt              DateTime?
+  certificateNumber   String?      @unique // e.g. MEWA-2026-123456
+  certificateIssuedAt DateTime?
+  certificateExpiresAt DateTime?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+  logs                RequestLog[]
+}
+
+model RequestLog {
+  id              String         @id @default(cuid())
+  requestId       String
+  request         ServiceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  stepIndex       Int
+  stepName        String
+  stepType        String         // SUBMIT | HUMAN | WSO2 | RESUBMIT
+  actorName       String
+  actorRole       String
+  action          String         // SUBMITTED | APPROVED | REJECTED | RETURNED | ON_HOLD | RESUBMITTED | WSO2_SUCCESS | WSO2_FAILED
+  comment         String?
+  payloadSnapshot String?        // JSON string for WSO2 request/response debugging
+  createdAt       DateTime       @default(now())
+}
+
+model LookupTable {
+  id              String          @id @default(cuid())
+  code            String          @unique // e.g. "regions", "governorates", "visit_purposes"
+  name            String
+  description     String          @default("")
+  parentTableCode String?         // optional parent table code for cascading lookups
+  systemId        String?
+  system          MinistrySystem? @relation(fields: [systemId], references: [id], onDelete: SetNull)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+}
+
+model LookupItem {
+  id         String  @id @default(cuid())
+  category   String  // matches LookupTable.code
+  code       String
+  label      String
+  parentCode String? // e.g. region code for governorates cascading filter
+  sortOrder  Int     @default(0)
+
+  @@unique([category, code])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  entityType String   // SERVICE | WORKFLOW
+  entityId   String
+  entityName String
+  action     String   // CREATE | UPDATE | DELETE
+  actorName  String   @default("محمد عبدالرحيم علوان")
+  actorEmail String   @default("melwan@mewa.gov.sa")
+  summary    String
+  details    String   @default("[]") // JSON array of detailed Arabic change lines
+  createdAt  DateTime @default(now())
+}
+
+model NotificationLog {
+  id              String   @id @default(cuid())
+  requestId       String?
+  requestNumber   String?
+  audience        String   // BENEFICIARY | EMPLOYEE
+  recipientName   String
+  recipientTarget String   // phone, email, or employee group/username
+  channel         String   // IN_APP | SMS | EMAIL
+  title           String
+  message         String
+  stageCode       String?
+  stageName       String?
+  isRead          Boolean  @default(false)
+  status          String   @default("SENT") // SENT | SIMULATED
+  createdAt       DateTime @default(now())
+}
+
+model GeneralRule {
+  id                     String   @id @default(cuid())
+  code                   String   @unique
+  nameAr                 String
+  nameEn                 String   @default("")
+  description            String   @default("")
+  category               String   @default("ELIGIBILITY") // ELIGIBILITY | COMPLIANCE | IDENTITY | COMMERCIAL
+  beneficiaryScope       String   @default("ALL") // Legacy summary: ALL | INDIVIDUAL | BUSINESS | CUSTOM
+  allowedBeneficiaries   String   @default("[\"INDIVIDUAL\",\"BUSINESS\",\"GOVERNMENT\",\"VISITOR\",\"VOLUNTARY\"]")
+  typeConfigs            String   @default("{}") // JSON map: { [BeneficiaryType]: { conditionAr, wso2Endpoint } }
+  paramType              String   @default("NONE") // NONE | MIN_AGE | NATIONALITIES | ISIC_CODES
+  defaultParams          String   @default("{}")
+  individualConditionAr  String   @default("")
+  businessConditionAr    String   @default("")
+  individualWso2Endpoint String?
+  businessWso2Endpoint   String?
+  isBuiltIn              Boolean  @default(false)
+  isActive               Boolean  @default(true)
+  sortOrder              Int      @default(0)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+}
