@@ -149,3 +149,82 @@ export async function dispatchStageNotifications(params: {
     await prisma.notificationLog.createMany({ data: records });
   }
 }
+
+// صندوق إشعارات فعلي داخل المنصة (قرار 2026-12-22): الإشعار الداخلي يصل
+// للمستخدم التجريبي ويُقرأ، وقناتا البريد والرسالة سجل محاكاة موسوم.
+import { DEMO_USERS, demoUserByNationalId } from "./demo-identity";
+
+export async function notifyRequestEvent(params: {
+  request: NotificationContextRequest & {
+    applicantUserId?: string | null;
+    applicantNationalId?: string | null;
+    environment?: string | null;
+  };
+  title: string;
+  message: string;
+  stageCode?: string | null;
+  stageName?: string | null;
+  toBeneficiary?: boolean;
+  toGroupCodes?: string[];
+}) {
+  const { request: req, title, message } = params;
+  const environment = req.environment || "PRODUCTION";
+  const recipients: Array<{ userId: string; name: string; audience: string; email?: string; phone?: string }> = [];
+  if (params.toBeneficiary !== false) {
+    const ben =
+      DEMO_USERS.find((u) => u.id === req.applicantUserId) ||
+      demoUserByNationalId(req.applicantNationalId);
+    recipients.push({
+      userId: ben?.id || req.applicantUserId || "",
+      name: req.applicantName,
+      audience: "BENEFICIARY",
+      email: req.applicantEmail,
+      phone: req.applicantPhone,
+    });
+  }
+  if (params.toGroupCodes?.length) {
+    for (const u of DEMO_USERS.filter(
+      (x) => x.role === "EMPLOYEE" && x.groupCodes.some((g) => params.toGroupCodes!.includes(g))
+    )) {
+      recipients.push({ userId: u.id, name: u.name, audience: "EMPLOYEE", email: u.email });
+    }
+  }
+  const records = recipients.flatMap((r) => [
+    {
+      requestId: req.id, requestNumber: req.requestNumber, audience: r.audience,
+      recipientUserId: r.userId, environment, recipientName: r.name,
+      recipientTarget: r.name, channel: "IN_APP", title, message,
+      stageCode: params.stageCode || null, stageName: params.stageName || null,
+      isRead: false, status: "SENT",
+    },
+    ...(r.email
+      ? [{
+          requestId: req.id, requestNumber: req.requestNumber, audience: r.audience,
+          recipientUserId: r.userId, environment, recipientName: r.name,
+          recipientTarget: r.email, channel: "EMAIL", title, message,
+          stageCode: params.stageCode || null, stageName: params.stageName || null,
+          isRead: false, status: "SIMULATED",
+        }]
+      : []),
+    ...(r.phone
+      ? [{
+          requestId: req.id, requestNumber: req.requestNumber, audience: r.audience,
+          recipientUserId: r.userId, environment, recipientName: r.name,
+          recipientTarget: r.phone, channel: "SMS", title, message,
+          stageCode: params.stageCode || null, stageName: params.stageName || null,
+          isRead: false, status: "SIMULATED",
+        }]
+      : []),
+  ]);
+  if (records.length) await prisma.notificationLog.createMany({ data: records });
+}
+
+/** أكواد مجموعات مرحلة من معرفات مجموعاتها. */
+export async function stageGroupCodes(stageId?: string | null): Promise<string[]> {
+  if (!stageId) return [];
+  const actors = await prisma.stageActor.findMany({
+    where: { stageId },
+    include: { group: { select: { code: true } } },
+  });
+  return actors.map((a) => a.group.code);
+}

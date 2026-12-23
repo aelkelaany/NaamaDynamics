@@ -3,6 +3,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
+import { uploadAttachment } from "@/lib/attachment-client";
+import { attachmentDisplayName } from "@/lib/attachments";
+import { AttachmentValueView } from "@/components/AttachmentValueView";
 import { useParams } from "next/navigation";
 import {
   CheckCircle2,
@@ -34,11 +37,14 @@ import {
   REQUEST_STATUS_META,
 } from "@/lib/types";
 import { evaluateBusinessRules } from "@/lib/rules-engine";
-import { isInternalSection, procedureLinkLabel, sectionAudienceLabel } from "@/lib/procedure-link";
+import { beneficiaryProgress, isFieldInternal, isInternalSection, procedureLinkLabel, sectionAudienceLabel } from "@/lib/procedure-link";
 import { isForwardWorkflowStage } from "@/lib/workflow-utils";
 import { MapValueDisplay } from "@/components/MapValueDisplay";
 import { DynamicServiceApplyWizard } from "@/components/DynamicServiceApplyWizard";
 import { readAdminSession } from "./AdminAuthGate";
+import EndorsementLetter from "@/components/EndorsementLetter";
+import { outputTypeLabel } from "@/lib/service-outputs";
+import { AppointmentPanel } from "@/components/AppointmentPanel";
 
 const MapPickerField = dynamic(() => import("@/components/MapPickerField"), {
   ssr: false,
@@ -105,6 +111,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
       activeTransitions?: ActiveTransition[];
       stateMachineStages?: StateMachineStage[];
       currentStageFormSchema?: StageFormField[];
+      currentStageFormSettings?: { filler: string; audience: string; fillTiming: string; actionCode?: string; formType: string } | null;
       employeeGroups?: EmployeeGroupWithMembers[];
     }) | null
   >(null);
@@ -116,6 +123,8 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
   const [stageFormValues, setStageFormValues] = useState<Record<string, unknown>>({});
   const [paymentAmountInput, setPaymentAmountInput] = useState<string>("");
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"data" | "procedures" | "logs">("data");
+  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
 
   const loadRequest = useCallback(async () => {
     try {
@@ -125,11 +134,41 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
           activeTransitions?: ActiveTransition[];
           stateMachineStages?: StateMachineStage[];
           currentStageFormSchema?: StageFormField[];
+          currentStageFormSettings?: { filler: string; audience: string; fillTiming: string; actionCode?: string; formType: string } | null;
           employeeGroups?: EmployeeGroupWithMembers[];
         };
         setReqData(parsed);
         setEditFormData(parsed.formData || {});
-        setStageFormValues({});
+        // نموذج الإجراء يأتي بناء على الإجراء، وحقوله المعروفة معبأة من الطلب
+        // والتحقق ونماذج المراحل السابقة المتراكمة، لا فارغة.
+        const accumulated: Record<string, unknown> = {};
+        for (const sub of Object.values(parsed.stageFormData || {}))
+          for (const f of sub.fields) if (f.value !== undefined && f.value !== "") accumulated[f.key] = f.value;
+        const card = String(parsed.formData?.licenseVerificationResult || "");
+        const cardValue = (key: string): string | undefined => {
+          if (!card) return undefined;
+          if (key === "projectLocation") {
+            const region = card.match(/المنطقة\s+([^،\n]+)/)?.[1]?.trim();
+            const city = card.match(/المدينة\/المحافظة\s+([^،\n]+)/)?.[1]?.trim();
+            return region || city ? [region, city].filter(Boolean).join(" — ") : undefined;
+          }
+          if (key === "licenseDate") return card.match(/تاريخ الإصدار\s+([0-9/\-]+)/)?.[1];
+          if (key === "licenseNumber") return card.match(/رقم الترخيص\s+([^،\n]+)/)?.[1]?.trim();
+          return undefined;
+        };
+        const prefill: Record<string, unknown> = {};
+        for (const fld of parsed.currentStageFormSchema || []) {
+          const fromCard = cardValue(fld.key);
+          const fromSource = fld.prefillFrom && fld.prefillFrom !== "licenseVerificationResult"
+            ? parsed.formData?.[fld.prefillFrom] : undefined;
+          const v = accumulated[fld.key] ?? fromCard ?? fromSource ??
+            (fld.prefillFrom ? accumulated[fld.prefillFrom] : undefined) ?? parsed.formData?.[fld.key];
+          if (v !== undefined && v !== "") prefill[fld.key] = v;
+        }
+        if (parsed.formData?.operationalLicenseNumber && !prefill.licenseNumber)
+          prefill.licenseNumber = parsed.formData.operationalLicenseNumber;
+        setStageFormValues(prefill);
+        setSelectedTransitionId(null);
         if (parsed.paymentAmount !== null && parsed.paymentAmount !== undefined) {
           setPaymentAmountInput(String(parsed.paymentAmount));
         }
@@ -277,6 +316,18 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
   const statusMeta = REQUEST_STATUS_META[effectiveStatusKey] || REQUEST_STATUS_META.IN_PROGRESS;
   const currentStep = reqData.workflowSnapshot[reqData.currentStepIndex];
   const integrationEntries = Object.entries(reqData.integrationOutputs || {});
+  const selectedTransition = (reqData.activeTransitions || []).find((t) => t.id === selectedTransitionId) || null;
+  const selectedIsNegative = selectedTransition ? (
+    selectedTransition.actionColor === "red" ||
+    /REJECT|RETURN|HOLD/.test((selectedTransition.actionCode || "").toUpperCase()) ||
+    /رفض|إرجاع|ارجاع|تعليق/.test(selectedTransition.actionNameAr || "")
+  ) : false;
+  const formSettings = reqData.currentStageFormSettings;
+  const showProcedureForm = Boolean(reqData.currentStageFormSchema?.length) && (
+    !(reqData.activeTransitions?.length) ||
+    (Boolean(selectedTransition) && !selectedIsNegative &&
+      (!formSettings?.actionCode || formSettings.actionCode === selectedTransition?.actionCode))
+  );
   const currentForwardIndex = currentSmStage
     ? forwardSmStages.findIndex((s) => s.code === currentSmStage.code)
     : -1;
@@ -519,6 +570,34 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
         </section>
       )}
 
+      {!isAdmin && (
+        <section className="max-w-[1360px] mx-auto px-4 sm:px-6 pt-6">
+          <ol className="flex items-center gap-2">
+            {beneficiaryProgress(reqData.status, reqData.beneficiaryStatus).map((st, i) => (
+              <li key={st.label} className="flex items-center gap-2">
+                {i > 0 && <span className="w-8 h-px bg-slate-300" />}
+                <span className={`px-3 py-1.5 rounded-full text-xs font-bold border ${st.state === "done" ? "bg-[#E6F4EC] border-[#1B8354]/40 text-[#0B4F32]" : st.state === "current" ? "bg-[#1B8354] border-[#1B8354] text-white" : "bg-white border-slate-200 text-slate-400"}`}>{st.label}</span>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+
+      {isAdmin && (
+        <nav className="flex flex-wrap gap-2 border-b border-slate-200" aria-label="تبويبات الطلب">
+          {([
+            ["data", "بيانات الطلب المتراكمة"],
+            ["procedures", "الإجراءات"],
+            ["logs", `سجل الحركات (${reqData.logs?.length || 0})`],
+          ] as const).map(([key, label]) => (
+            <button key={key} type="button" onClick={() => setActiveTab(key)}
+              className={`px-4 py-2.5 text-xs font-extrabold rounded-t-lg border-b-2 cursor-pointer ${activeTab === key ? "border-[#1B8354] text-[#146C43] bg-[#F0F7F4]" : "border-transparent text-slate-500 hover:text-slate-800"}`}>
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
+
       {/* MAIN BODY */}
       <section
         className={
@@ -528,14 +607,14 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
         }
       >
         {/* Main Column */}
-        <div className={isAdmin ? "lg:col-span-8 space-y-6" : "lg:col-span-12 space-y-6"}>
+        <div className={isAdmin ? `lg:col-span-8 space-y-6 ${activeTab === "logs" ? "hidden" : ""}` : "lg:col-span-12 space-y-6"}>
           {/* EMPLOYEE ACTION PANEL — ONLY in Admin Portal when NOT returned to beneficiary */}
           {isAdmin &&
             !isReturnedToBeneficiary &&
             (reqData.status === "IN_PROGRESS" || reqData.status === "ON_HOLD") &&
             ((reqData.activeTransitions && reqData.activeTransitions.length > 0) ||
               currentStep?.type === "HUMAN") && (
-              <div className="bg-[#F0F7F4] border-2 border-[#1B8354]/40 rounded-xl p-6 space-y-4">
+              <div className={`bg-[#F0F7F4] border-2 border-[#1B8354]/40 rounded-xl p-6 space-y-4 ${activeTab !== "procedures" ? "hidden" : ""}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base font-extrabold text-[#146C43]">
@@ -554,13 +633,28 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                   />
                 </div>
 
+                {(reqData.activeTransitions?.length || 0) > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-extrabold text-slate-800">اختر الإجراء أولًا — يظهر نموذجه بناءً عليه:</div>
+                    <div className="flex flex-wrap gap-2">
+                      {(reqData.activeTransitions || []).map((tr) => (
+                        <button key={tr.id} type="button" onClick={() => setSelectedTransitionId(tr.id)}
+                          className={`px-4 py-2 rounded-lg text-xs font-bold border cursor-pointer ${selectedTransitionId === tr.id ? "bg-[#1B8354] text-white border-[#1B8354]" : "bg-white text-slate-700 border-slate-300 hover:border-[#1B8354]"}`}>
+                          {tr.actionNameAr}
+                        </button>
+                      ))}
+                    </div>
+                    {!selectedTransition && <p className="text-[11px] text-slate-500">لم يُختر إجراء بعد؛ نموذج الإجراء وأزرار التنفيذ تظهر بعد الاختيار.</p>}
+                  </div>
+                )}
+
                 {/* Stage-Bound Dynamic Employee Form */}
-                {reqData.currentStageFormSchema && reqData.currentStageFormSchema.length > 0 && (
+                {showProcedureForm && reqData.currentStageFormSchema && (
                   <div className="bg-white rounded-xl border border-emerald-200 p-4 space-y-3.5">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-2">
                       <h3 className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                         <ClipboardList className="w-4 h-4 text-[#1B8354]" />
-                        نموذج بيانات المرحلة ({reqData.currentStageName})
+                        نموذج الإجراء: {selectedTransition?.actionNameAr || reqData.currentStageName} ({reqData.currentStageName})
                       </h3>
                       <span className="text-[10px] text-slate-500">
                         تُحفظ هذه البيانات تلقائياً عند تنفيذ الإجراء
@@ -599,11 +693,18 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                                 {fld.required && <span className="text-rose-600 mr-1">*</span>}
                               </label>
                               <div className="flex items-center gap-1.5">
-                                {fld.visibleToBeneficiary && (
+                                {formSettings?.audience === "INTERNAL" || !fld.visibleToBeneficiary ? (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-[10px] font-bold text-slate-600">
+                                    إجراء داخلي — لا يظهر للمستفيد
+                                  </span>
+                                ) : (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-[10px] font-bold text-sky-700">
                                     <Eye className="w-2.5 h-2.5" />
                                     يظهر للمستفيد
                                   </span>
+                                )}
+                                {fld.readOnly && (
+                                  <span className="inline-flex px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-bold text-amber-700">من الطلب/التحقق — قراءة فقط</span>
                                 )}
                                 {fld.type === "group_user" && fld.assignNextStage && (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
@@ -683,20 +784,21 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                               <div className="space-y-1">
                                 <input
                                   type="file"
-                                  onChange={(e) => {
+                                  onChange={async (e) => {
                                     const f = e.target.files?.[0];
-                                    if (f) {
-                                      setStageFormValues((prev) => ({
-                                        ...prev,
-                                        [fld.key]: f.name,
-                                      }));
+                                    if (!f) return;
+                                    try {
+                                      const up = await uploadAttachment(f, fld.key);
+                                      setStageFormValues((prev) => ({ ...prev, [fld.key]: up }));
+                                    } catch (err) {
+                                      alert(err instanceof Error ? err.message : "تعذر رفع الملف");
                                     }
                                   }}
                                   className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs file:ml-3 file:py-1 file:px-3 file:rounded file:border-0 file:bg-[#F0F7F4] file:text-[#146C43] file:font-bold"
                                 />
                                 {Boolean(val) && (
                                   <div className="text-[11px] text-[#146C43] font-semibold">
-                                    الملف المرفق: {String(val)}
+                                    الملف المرفق: {attachmentDisplayName(val)}
                                   </div>
                                 )}
                               </div>
@@ -734,7 +836,8 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                                   }))
                                 }
                                 placeholder={fld.placeholder || ""}
-                                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:border-[#1B8354]"
+                                readOnly={Boolean(fld.readOnly)}
+                                className={`w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1B8354] ${fld.readOnly ? "bg-slate-100 text-slate-600" : "bg-white"}`}
                               />
                             )}
                           </div>
@@ -744,6 +847,32 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                   </div>
                 )}
 
+                {isAdmin && ["COOP_STUDY","COOP_RECOMMENDATION","COOP_FINAL_APPROVAL"].includes(reqData.currentStageCode || "") && selectedTransition && !selectedIsNegative && (() => {
+                  const saved: Record<string, unknown> = {};
+                  for (const sub of Object.values(reqData.stageFormData || {})) for (const f of sub.fields) saved[f.key] = f.value;
+                  const v = { ...saved, ...stageFormValues };
+                  const fd = reqData.formData || {};
+                  return (
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-extrabold text-slate-900">معاينة خطاب التأييد (Main013) — قالب مربوط بنموذج الإجراء «{selectedTransition.actionNameAr}»، يقرأ قيم الحقول الستة وبيانات الطلب ويتحدث مع التعبئة</h3>
+                      {reqData.currentStageCode !== "COOP_STUDY" && (
+                        <div className="bg-white rounded-xl border border-slate-200 p-4 text-xs space-y-1">
+                          <div className="font-bold">بيانات استكمال الخطاب والتوصية (Main016 — للقراءة فقط)</div>
+                          {([["projectName","اسم المشروع"],["projectLocation","موقع المشروع"],["licenseNumber","رقم الترخيص التشغيلي"],["licenseDate","تاريخ الترخيص التشغيلي"],["addresseeTitle","المسمى الوظيفي للمخاطب"],["recommendation","التوصية"]] as const).map(([k,label]) => (
+                            <div key={k} className="text-slate-700"><span className="font-bold">{label}:</span> {String(v[k] ?? "—")}</div>
+                          ))}
+                        </div>
+                      )}
+                      <EndorsementLetter d={{ preview: true, template: reqData.letterTemplate, recommendation: String(v.recommendation || ""), serviceName: reqData.serviceName,
+                        addresseeTitle: String(v.addresseeTitle || ""), fundingEntity: String(fd.fundingEntity || ""),
+                        coopName: reqData.applicantOrgName || reqData.applicantName,
+                        registrationNumber: String(fd.registrationNumber || ""), crNumber: reqData.applicantCrNumber || undefined,
+                        requestNumber: reqData.requestNumber, requestDate: new Date(reqData.createdAt).toLocaleDateString("ar-SA"),
+                        projectName: String(v.projectName || ""), projectLocation: String(v.projectLocation || ""),
+                        licenseNumber: String(v.licenseNumber || fd.operationalLicenseNumber || ""), licenseDate: String(v.licenseDate || "") }} />
+                    </div>
+                  );
+                })()}
                 <textarea
                   rows={2}
                   value={comment}
@@ -814,7 +943,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                   return (
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center gap-3">
-                        {allowedTransitions.map((tr) => (
+                        {allowedTransitions.filter((tr) => tr.id === selectedTransitionId).map((tr) => (
                           <button
                             key={tr.id}
                             disabled={busy}
@@ -823,7 +952,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                               TRANSITION_BTN_CLASS[tr.actionColor] || TRANSITION_BTN_CLASS.green
                             }`}
                           >
-                            <span>{tr.actionNameAr}</span>
+                            <span>تنفيذ الإجراء: {tr.actionNameAr}</span>
                             {tr.requiresComment && (
                               <span className="text-[10px] opacity-85">(يتطلب تعليقاً)</span>
                             )}
@@ -882,7 +1011,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
 
           {/* RETRY WSO2 PANEL — ONLY in Admin Portal */}
           {isAdmin && reqData.status === "INTEGRATION_FAILED" && (
-            <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className={`bg-rose-50 border border-rose-200 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4 ${activeTab !== "procedures" ? "hidden" : ""}`}>
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
                 <div>
@@ -907,7 +1036,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
 
           {/* ADMIN NOTICE WHEN RETURNED FOR EDIT */}
           {isAdmin && isReturnedToBeneficiary && (
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 flex items-start gap-3">
+            <div className={`bg-amber-50 border border-amber-200 rounded-xl p-5 flex items-start gap-3 ${activeTab !== "procedures" ? "hidden" : ""}`}>
               <RotateCcw className="w-5 h-5 text-amber-700 mt-0.5 shrink-0" />
               <div className="text-xs space-y-1">
                 <h2 className="text-sm font-extrabold text-amber-900">
@@ -1128,6 +1257,8 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
             </div>
           )}
 
+          <AppointmentPanel requestId={reqData.id} serviceId={reqData.serviceId} />
+
           {/* OFFICIAL CERTIFICATE / PERMIT + QR VERIFICATION CARD (Both Admin & Beneficiary) */}
           {reqData.certificateNumber && (
             <div className="bg-white rounded-xl border-2 border-[#1B8354]/40 p-5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
@@ -1187,6 +1318,72 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
             </div>
           )}
 
+          {/* ISSUED OUTPUTS (المخرجات المتعددة): كل مخرج برقمه وحالته وانتهائه */}
+          {(reqData.issuedOutputs?.length ?? 0) > 0 && (
+            <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3 shadow-xs">
+              <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#1B8354]" />
+                المخرجات الصادرة ({reqData.issuedOutputs!.length})
+              </h3>
+              <div className="space-y-2">
+                {reqData.issuedOutputs!.map((output) => (
+                  <div
+                    key={output.outputId}
+                    className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="font-bold text-slate-900">
+                        {output.name}
+                        <span className="text-slate-500 font-semibold"> • {outputTypeLabel(output.type)}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 text-slate-600">
+                        <span>
+                          الرقم: <strong className="font-mono text-[#146C43]">{output.number}</strong>
+                        </span>
+                        <span>
+                          الإصدار:{" "}
+                          <strong className="font-mono">
+                            {new Date(output.issuedAt).toLocaleDateString("ar-SA")}
+                          </strong>
+                        </span>
+                        <span>
+                          الانتهاء:{" "}
+                          <strong className="font-mono">
+                            {new Date(output.expiresAt).toLocaleDateString("ar-SA")}
+                          </strong>
+                        </span>
+                      </div>
+                      {output.effectiveStatus === "REVOKED" && output.revokeReason && (
+                        <div className="text-rose-700">سبب الإلغاء: {output.revokeReason}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex px-2.5 py-1 rounded-full font-bold ${
+                          output.effectiveStatus === "ACTIVE"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : output.effectiveStatus === "EXPIRED"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-rose-100 text-rose-800"
+                        }`}
+                      >
+                        {output.statusLabel || output.effectiveStatus}
+                      </span>
+                      <Link
+                        href={`/verify/${encodeURIComponent(output.number)}`}
+                        target="_blank"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-[#F0F7F4] hover:bg-emerald-100 text-[#146C43] font-bold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        التحقق
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* EXTERNAL BENEFICIARY: UNDER REVIEW CARD (No internal stages or logs shown) */}
           {!isAdmin && benStatus === "UNDER_REVIEW" && (
             <div className="bg-sky-50 border border-sky-200 rounded-xl p-5 flex items-start gap-3">
@@ -1205,7 +1402,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
 
           {/* WSO2 INTEGRATION OUTPUTS CARD — Admin Only */}
           {isAdmin && integrationEntries.length > 0 && (
-            <div className="bg-white rounded-xl border border-indigo-200 overflow-hidden">
+            <div className={`bg-white rounded-xl border border-indigo-200 overflow-hidden ${isAdmin && activeTab !== "data" ? "hidden" : ""}`}>
               <div className="bg-indigo-50 px-5 py-3.5 border-b border-indigo-100 flex items-center gap-2">
                 <Cpu className="w-4 h-4 text-indigo-700" />
                 <h2 className="text-sm font-bold text-indigo-900">
@@ -1231,7 +1428,10 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
 
           {/* COMPLETED STAGE FORMS (Internal Employee Forms / Visit Reports) — Admin Only */}
           {(() => {
+            const stageOrder = new Map(smStages.map((st, i) => [st.code, i]));
             const submissions = Object.values(reqData.stageFormData || {})
+              .sort((a, b) => (stageOrder.get(a.stageCode) ?? 999) - (stageOrder.get(b.stageCode) ?? 999)
+                || new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime())
               .map((sub) => ({
                 ...sub,
                 fields: isAdmin ? sub.fields : sub.fields.filter((f) => f.visibleToBeneficiary),
@@ -1241,13 +1441,13 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
             if (submissions.length === 0) return null;
 
             return (
-              <div className="bg-white rounded-xl border border-emerald-200 overflow-hidden">
+              <div className={`bg-white rounded-xl border border-emerald-200 overflow-hidden ${isAdmin && activeTab !== "data" ? "hidden" : ""}`}>
                 <div className="bg-[#F0F7F4] px-5 py-3.5 border-b border-emerald-200 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <ClipboardList className="w-4 h-4 text-[#1B8354]" />
                     <h2 className="text-sm font-bold text-[#146C43]">
                       {isAdmin
-                        ? "النماذج والتقارير المعبّأة في مراحل المعالجة"
+                        ? "بيانات المراحل والإجراءات السابقة — متراكمة بترتيب المراحل"
                         : "تحديثات المعالجة والزيارات الميدانية"}
                     </h2>
                   </div>
@@ -1290,7 +1490,9 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                                 </span>
                               )}
                             </div>
-                            {fld.type === "map" ? (
+                            {fld.type === "file" ? (
+                              <div className="font-bold text-slate-900"><AttachmentValueView value={fld.value} /></div>
+                            ) : fld.type === "map" ? (
                               <MapValueDisplay value={fld.value} />
                             ) : fld.type === "checkbox" ? (
                               <div className="font-bold text-slate-900">
@@ -1316,10 +1518,10 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
           })()}
 
           {/* SUBMITTED DYNAMIC FORM DATA */}
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className={`bg-white rounded-xl border border-slate-200 overflow-hidden ${isAdmin && activeTab !== "data" ? "hidden" : ""}`}>
             <div className="bg-[#F8FAF9] px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
               <FileText className="w-4 h-4 text-[#1B8354]" />
-              <h2 className="text-sm font-bold text-slate-900">البيانات المدخلة في الطلب</h2>
+              <h2 className="text-sm font-bold text-slate-900">بيانات الطلب كاملة — المسترجعة والمدخلة والمرفقات</h2>
             </div>
             <div className="p-5 space-y-6 text-xs">
               {/* البيانات المسترجعة كاملة */}
@@ -1360,7 +1562,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                   .filter(
                     (fStep) =>
                       !rulesEval.hiddenSteps.has(fStep.id) &&
-                      (isAdmin || fStep.sections.some((sec) => !isInternalSection(sec)))
+                      (isAdmin || fStep.sections.some((sec) => sec.fields.some((f) => !isFieldInternal(sec, f))))
                   )
                   .map((fStep) => (
                     <div key={fStep.id} className="space-y-3">
@@ -1370,7 +1572,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                       {fStep.sections
                         .filter(
                           (sec) =>
-                            (isAdmin || !isInternalSection(sec)) &&
+                            (isAdmin || sec.fields.some((f) => !isFieldInternal(sec, f))) &&
                             !rulesEval.hiddenSections.has(sec.id)
                         )
                         .map((sec) => {
@@ -1485,6 +1687,14 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
                                     </div>
                                   );
                                 }
+                                if (fld.type === "file") {
+                                  return (
+                                    <div key={fld.id} className="p-3 rounded-lg bg-slate-50">
+                                      <div className="text-slate-500">{fld.label}</div>
+                                      <div className="font-bold text-slate-900 mt-0.5"><AttachmentValueView value={val} access={fld.attachmentAccess} viewer={isAdmin ? "admin" : "beneficiary"} /></div>
+                                    </div>
+                                  );
+                                }
                                 const display =
                                   fld.type === "checkbox"
                                     ? val
@@ -1513,7 +1723,7 @@ export function RequestDetailView({ mode }: { mode: "admin" | "beneficiary" }) {
 
         {/* Left 4 cols: Chronological Audit & WSO2 Logs Timeline — Admin Only */}
         {isAdmin && (
-          <aside className="lg:col-span-4 bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <aside className={`lg:col-span-4 bg-white rounded-xl border border-slate-200 overflow-hidden ${activeTab !== "logs" ? "hidden" : "lg:col-span-12"}`}>
             <div className="bg-[#F8FAF9] px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
               <Clock className="w-4 h-4 text-[#1B8354]" />
               <h2 className="text-sm font-bold text-slate-900">

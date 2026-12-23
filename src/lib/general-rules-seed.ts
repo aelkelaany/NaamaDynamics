@@ -167,20 +167,20 @@ export const BUILTIN_GENERAL_RULES = [
   },
   {
     code: "NATIONALITY",
-    nameAr: "التحقق من جنسية المستفيد",
-    nameEn: "Applicant Nationality",
+    nameAr: "أهلية المتقدم من حيث الجنسية والحالة",
+    nameEn: "Applicant Nationality & Status Eligibility",
     description:
-      "التحقق من توافق جنسية المستفيد مع الجنسيات المسموح لها بالتقديم على الخدمة (أو مفتوح للجميع).",
+      "التحقق من انطباق فئة واحدة على الأقل من فئات الجنسية والحالة المسموحة على المتقدم (سعودي، خليجي، مقيم بإقامة سارية، زائر، من القبائل النازحة)، أو مفتوح للجميع.",
     category: "IDENTITY",
     beneficiaryScope: "INDIVIDUAL",
     allowedBeneficiaries: JSON.stringify(["INDIVIDUAL", "VISITOR"]),
     typeConfigs: JSON.stringify({
       INDIVIDUAL: {
-        conditionAr: "متاح للتقديم للجنسية: {{nationalities}}.",
+        conditionAr: "متاح {{nationalities}}.",
         wso2Endpoint: "/api/mock-wso2/nafath-profile",
       },
       VISITOR: {
-        conditionAr: "متاح للزوار من الجنسية: {{nationalities}}.",
+        conditionAr: "متاح {{nationalities}}.",
         wso2Endpoint: "/api/mock-wso2/nafath-profile",
       },
     }),
@@ -189,7 +189,7 @@ export const BUILTIN_GENERAL_RULES = [
       nationalityMode: "ALL",
       allowedNationalities: ["SA"],
     }),
-    individualConditionAr: "متاح للتقديم للجنسية: {{nationalities}}.",
+    individualConditionAr: "متاح {{nationalities}}.",
     businessConditionAr: "",
     individualWso2Endpoint: "/api/mock-wso2/nafath-profile",
     businessWso2Endpoint: null,
@@ -344,6 +344,18 @@ export async function ensureGeneralRulesSeeded() {
         data: { description: cleaned },
       });
     }
+  }
+
+  // تحديث اسم وصياغة قاعدة الجنسية والحالة في القواعد القائمة (الكود ثابت).
+  const natRule = BUILTIN_GENERAL_RULES.find((r) => r.code === "NATIONALITY");
+  if (natRule && existing.some((r) => r.code === "NATIONALITY")) {
+    await prisma.generalRule.update({
+      where: { code: "NATIONALITY" },
+      data: {
+        nameAr: natRule.nameAr, nameEn: natRule.nameEn, description: natRule.description,
+        typeConfigs: natRule.typeConfigs, individualConditionAr: natRule.individualConditionAr,
+      },
+    });
   }
 
   if (existing.length >= BUILTIN_GENERAL_RULES.length) {

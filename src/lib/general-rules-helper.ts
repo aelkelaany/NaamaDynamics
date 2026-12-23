@@ -6,11 +6,54 @@ import type {
   ServiceGeneralRuleBinding,
 } from "./types";
 
-export const NATIONALITY_OPTIONS: Array<{ code: string; label: string }> = [
-  { code: "SA", label: "سعودي" },
-  { code: "GCC", label: "مواطنو دول مجلس التعاون الخليجي" },
-  { code: "RESIDENT", label: "مقيم (إقامة نظامية سارية)" },
+// فئات قاعدة «أهلية المتقدم من حيث الجنسية والحالة» (الكود NATIONALITY للتوافق).
+// المنطق بين الفئات المختارة «أو»: يكفي انطباق فئة واحدة على المتقدم.
+export const NATIONALITY_OPTIONS: Array<{ code: string; label: string; beneficiaryLabel: string }> = [
+  { code: "SA", label: "سعودي", beneficiaryLabel: "للسعوديين" },
+  { code: "GCC", label: "مواطنو دول مجلس التعاون الخليجي (والسعودي داخل فيها)", beneficiaryLabel: "لمواطني دول مجلس التعاون الخليجي" },
+  { code: "RESIDENT", label: "مقيم (إقامة نظامية سارية)", beneficiaryLabel: "للمقيمين بإقامة نظامية سارية" },
+  { code: "VISITOR", label: "زائر (رقم حدود / جواز سفر)", beneficiaryLabel: "للزوار" },
+  { code: "DISPLACED_TRIBES", label: "من القبائل النازحة", beneficiaryLabel: "من القبائل النازحة" },
 ];
+
+export interface ApplicantCategoryProfile {
+  nationalityCode?: string;
+  iqamaValid?: boolean;
+}
+
+// هل تنطبق فئة مختارة على المتقدم؟ السعودي داخل في الخليجيين،
+// والمقيم لا ينطبق إلا بإقامة سارية، والقبائل النازحة فئة كغيرها:
+// من تعيده بيانات الهوية بها ينطبق مباشرة. مصدر بيانات الفئة في
+// الإنتاج سؤال تكامل موثق، لا آلية بديلة داخل المنصة.
+export function applicantMatchesCategory(
+  profile: ApplicantCategoryProfile,
+  category: string
+): boolean {
+  const actual = profile.nationalityCode || "";
+  if (category === "SA") return actual === "SA";
+  if (category === "GCC") return actual === "GCC" || actual === "SA";
+  if (category === "RESIDENT") return actual === "RESIDENT" && profile.iqamaValid !== false;
+  if (category === "VISITOR") return actual === "VISITOR";
+  if (category === "DISPLACED_TRIBES") return actual === "DISPLACED_TRIBES";
+  return false;
+}
+
+// منع حفظ وضع «تحديد فئات معينة» فارغًا أو بفئات غير معروفة (واجهة وخادم).
+export function validateNationalityBindings(config: unknown): string | null {
+  const rules = (config as { generalRules?: Array<Record<string, unknown>> })?.generalRules || [];
+  for (const b of rules) {
+    if (b.ruleCode !== "NATIONALITY" || !b.enabled) continue;
+    if (b.nationalityMode === "SPECIFIC") {
+      const allowed = Array.isArray(b.allowedNationalities) ? b.allowedNationalities : [];
+      if (allowed.length === 0)
+        return "قاعدة أهلية المتقدم من حيث الجنسية والحالة: وضع «تحديد فئات معينة» لا يُحفظ دون اختيار فئة واحدة على الأقل.";
+      const known = new Set(NATIONALITY_OPTIONS.map((n) => n.code));
+      const bad = allowed.filter((c) => !known.has(String(c)));
+      if (bad.length) return `فئات جنسية وحالة غير معروفة: ${bad.join("، ")}`;
+    }
+  }
+  return null;
+}
 
 export const COMMON_ISIC_PRESETS: Array<{ code: string; label: string }> = [
   { code: "0141", label: "0141 - تربية الأبقار والماشية" },
@@ -21,11 +64,13 @@ export const COMMON_ISIC_PRESETS: Array<{ code: string; label: string }> = [
   { code: "7500", label: "7500 - الأنشطة البيطرية" },
 ];
 
+// نص الفئات للمستفيد بمنطق «أو»: «للسعوديين أو من القبائل النازحة».
+// الاختيار الفارغ خطأ إعداد لا يعني الجميع، فيظهر كما هو حتى يُصحح.
 export function nationalityCodesToLabel(codes?: string[]): string {
-  if (!codes || codes.length === 0) return "جميع الجنسيات";
+  if (!codes || codes.length === 0) return "فئات غير محددة بعد (خطأ إعداد)";
   return codes
-    .map((c) => NATIONALITY_OPTIONS.find((n) => n.code === c)?.label || c)
-    .join(" / ");
+    .map((c) => NATIONALITY_OPTIONS.find((n) => n.code === c)?.beneficiaryLabel || c)
+    .join(" أو ");
 }
 
 export function ruleAppliesToBeneficiary(
@@ -73,7 +118,7 @@ export function formatRuleConditionText(
 
   const allowedNats =
     natMode === "ALL"
-      ? "جميع الجنسيات (لا يشترط جنسية محددة)"
+      ? "لجميع الجنسيات والحالات (لا يشترط فئة محددة)"
       : nationalityCodesToLabel(binding?.allowedNationalities);
 
   const isicText =
@@ -137,7 +182,7 @@ export function buildServiceConditionLines(
       rule.code === "NATIONALITY" &&
       binding.nationalityMode === "ALL"
     ) {
-      lines.push("التقديم متاح لجميع الجنسيات (لا يشترط جنسية محددة).");
+      lines.push("التقديم متاح لجميع الجنسيات والحالات (لا يشترط فئة محددة).");
       continue;
     }
     lines.push(formatRuleConditionText(rule, binding, beneficiaryType));

@@ -25,6 +25,7 @@ import {
   Presentation,
 } from "lucide-react";
 import { NotificationBell } from "./NotificationBell";
+import { DemoIdentitySwitcher } from "./DemoIdentitySwitcher";
 import { NaamaOfficialLogo } from "./NaamaBrandMarks";
 import {
   AdminLoginScreen,
@@ -266,6 +267,7 @@ export function AdminSidebarShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-3 text-xs">
+            <DemoIdentitySwitcher />
             <NotificationBell audience="EMPLOYEE" />
             <Link
               href="/presentation"

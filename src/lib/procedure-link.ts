@@ -1,4 +1,4 @@
-import type { FormSection, FormStep, ProcedureLink } from "./types";
+import type { FormField, FormSection, FormStep, ProcedureLink, SectionFillTiming } from "./types";
 
 /** خطوات يضيفها معالج التقديم تلقائيًا؛ لا تُنشأ في محرر النموذج حتى لا تتكرر. */
 export const BUILT_IN_WIZARD_STEP_TITLES = [
@@ -60,6 +60,18 @@ export function validateProcedureLinks(
       ) {
         return `القسم «${section.title}» له ظهور غير صالح (${String(section.audience)}). اختر: يظهر لمقدم الطلب، أو إجراء داخلي.`;
       }
+      if (section?.fillTiming !== undefined && !["ON_SUBMIT", "AT_STAGE"].includes(section.fillTiming)) {
+        return `القسم «${section.title}» له توقيت تعبئة غير صالح. اختر: يُعبَّأ عند التقديم، أو عند مرحلته.`;
+      }
+      for (const field of section?.fields || []) {
+        if (field?.audienceOverride !== undefined && !["APPLICANT", "INTERNAL"].includes(field.audienceOverride)) {
+          return `الحقل «${field.label}» له تجاوز ظهور غير صالح.`;
+        }
+        const fl = field?.procedureLinkOverride;
+        if (fl?.mode === "PROCEDURE" && !stages.find((st) => st.code === fl.stageCode)) {
+          return `الحقل «${field.label}» مرتبط بإجراء غير موجود في مسار الخدمة (${fl.stageCode || "بدون مرحلة"}).`;
+        }
+      }
       const link: ProcedureLink | undefined = section?.procedureLink;
       if (!link || link.mode !== "PROCEDURE") continue;
       const stage = stages.find((s) => s.code === link.stageCode);
@@ -75,4 +87,45 @@ export function validateProcedureLinks(
     }
   }
   return null;
+}
+
+/** الظهور الفعلي للحقل: تجاوز الحقل إن وُجد، وإلا إعداد قسمه (قرار 2026-12-22). */
+export function effectiveAudience(section: FormSection, field?: FormField): "APPLICANT" | "INTERNAL" {
+  return field?.audienceOverride || section.audience || "APPLICANT";
+}
+export function isFieldInternal(section: FormSection, field?: FormField): boolean {
+  return effectiveAudience(section, field) === "INTERNAL";
+}
+/** ربط الحقل الفعلي بالإجراء: تجاوز الحقل إن وُجد، وإلا ربط قسمه. */
+export function effectiveProcedureLink(section: FormSection, field?: FormField): ProcedureLink | undefined {
+  return field?.procedureLinkOverride || section.procedureLink;
+}
+/** توقيت تعبئة القسم: عند مرحلته فقط إن اختير صراحة لقسم مرتبط بإجراء، وإلا عند التقديم. */
+export function sectionFillTiming(section: FormSection, field?: FormField): SectionFillTiming {
+  const t = field?.fillTimingOverride || section.fillTiming;
+  return t === "AT_STAGE" && effectiveProcedureLink(section, field)?.mode === "PROCEDURE"
+    ? "AT_STAGE"
+    : "ON_SUBMIT";
+}
+export function fillTimingLabel(section: FormSection): string {
+  return sectionFillTiming(section) === "AT_STAGE" ? "يُعبَّأ عند مرحلته" : "يُعبَّأ عند التقديم";
+}
+
+/**
+ * شريط تقدم المستفيد (قرار 2026-12-22): مرحلة إدخال الطلب تظهر باسم
+ * «تقديم الطلب» — حالية في المسودة ومكتملة بعد التقديم — والمراحل الداخلية مخفية.
+ */
+export function beneficiaryProgress(
+  status: string,
+  beneficiaryStatus?: string | null
+): Array<{ label: string; state: "done" | "current" | "upcoming" }> {
+  const draft = status === "DRAFT" || beneficiaryStatus === "DRAFT";
+  const finished = ["COMPLETED", "REJECTED", "CANCELLED"].includes(status);
+  const outcome =
+    status === "COMPLETED" ? "اكتمل الطلب" : status === "REJECTED" ? "انتهى الطلب" : status === "CANCELLED" ? "أُلغي الطلب" : "اكتمال الطلب";
+  return [
+    { label: "تقديم الطلب", state: draft ? "current" : "done" },
+    { label: "معالجة الطلب", state: draft ? "upcoming" : finished ? "done" : "current" },
+    { label: outcome, state: finished ? "done" : "upcoming" },
+  ];
 }

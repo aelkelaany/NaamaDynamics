@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { serializeRequest } from "@/lib/serializers";
+import { identityFromRequest, isBeneficiaryOwner } from "@/lib/demo-identity";
+import { parseStageFormSettings } from "@/lib/stage-form-settings";
+import { normalizeLetterTemplate } from "@/lib/letter-template";
+import { checkOutputExpiry } from "@/lib/service-outputs-server";
 
 export async function GET(
   req: NextRequest,
@@ -31,6 +35,14 @@ export async function GET(
   if (!reqRecord) {
     return NextResponse.json({ error: "الطلب غير موجود" }, { status: 404 });
   }
+  const user = identityFromRequest(req);
+  if (user.role === "BENEFICIARY" && !isBeneficiaryOwner(user, reqRecord)) {
+    return NextResponse.json({ error: "هذا الطلب ليس من طلباتك." }, { status: 403 });
+  }
+  // تنبيه انتهاء مخرجات هذا الطلب عند قراءة تفاصيله (مرة واحدة لكل مخرج)
+  await checkOutputExpiry([reqRecord]).catch((err) =>
+    console.error("Output expiry check error:", err)
+  );
 
   const currentSmStage = reqRecord.currentStageCode
     ? reqRecord.service.workflow?.stages.find((s) => s.code === reqRecord.currentStageCode)
@@ -53,6 +65,7 @@ export async function GET(
   });
 
   const serialized = serializeRequest(reqRecord);
+  serialized.letterTemplate = normalizeLetterTemplate((reqRecord.service as { letterTemplate?: string }).letterTemplate);
   const forBeneficiary = req.nextUrl.searchParams.get("audience") === "beneficiary";
   if (forBeneficiary) {
     // أقسام الإجراء الداخلي لا تظهر لمقدم الطلب ولا تصل بياناتها إليه
@@ -60,19 +73,34 @@ export async function GET(
     serialized.formSchemaSnapshot = serialized.formSchemaSnapshot
       .map((step) => ({
         ...step,
-        sections: step.sections.filter((sec) => {
-          if (sec.audience === "INTERNAL") {
-            internalKeys.add(sec.id);
-            sec.fields.forEach((f) => internalKeys.add(f.key));
-            return false;
-          }
-          return true;
-        }),
+        sections: step.sections
+          .map((sec) => ({
+            ...sec,
+            fields: sec.fields.filter((f) => {
+              const internal = (f.audienceOverride || sec.audience) === "INTERNAL";
+              if (internal) internalKeys.add(f.key);
+              return !internal;
+            }),
+          }))
+          .filter((sec) => {
+            if (sec.fields.length === 0) internalKeys.add(sec.id);
+            return sec.fields.length > 0;
+          }),
       }))
       .filter((step) => step.sections.length > 0);
     for (const k of internalKeys) delete serialized.formData[k];
-    for (const sub of Object.values(serialized.stageFormData || {})) {
+    const internalStageCodes = new Set(
+      (reqRecord.service.workflow?.stages || [])
+        .filter((st) => parseStageFormSettings(st.stageFormSettings, st.actorType).audience === "INTERNAL")
+        .map((st) => st.code)
+    );
+    for (const [code, sub] of Object.entries(serialized.stageFormData || {})) {
+      if (internalStageCodes.has(code)) { delete serialized.stageFormData[code]; continue; }
       sub.fields = sub.fields.filter((f) => f.visibleToBeneficiary);
+    }
+    // نموذج مرحلة الموظف الداخلي لا يصل المستفيد؛ نموذج المستفيد أثناء الإجراء يصله ليعبّئه
+    if (currentSmStage && parseStageFormSettings(currentSmStage.stageFormSettings, currentSmStage.actorType).filler !== "BENEFICIARY") {
+      currentStageFormSchema = [];
     }
     serialized.integrationOutputs = {};
   }
@@ -81,6 +109,7 @@ export async function GET(
     ...serialized,
     activeTransitions: currentSmStage?.transitions || [],
     currentStageFormSchema,
+    currentStageFormSettings: currentSmStage ? parseStageFormSettings(currentSmStage.stageFormSettings, currentSmStage.actorType) : null,
     currentStageActorType: currentSmStage?.actorType || null,
     employeeGroups: forBeneficiary ? [] : employeeGroups.map((g) => ({
       id: g.id,

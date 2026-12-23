@@ -88,6 +88,11 @@ export interface FormField {
   // For fields inside a repeatable section: prevent duplicate values across rows
   preventDuplicate?: boolean;
   isActive?: boolean;
+  // تجاوز اختياري على مستوى الحقل (قرار 2026-12-22): يرث إعداد قسمه ما لم يُغيَّر صراحة
+  audienceOverride?: FormSectionAudience;
+  procedureLinkOverride?: ProcedureLink;
+  fillTimingOverride?: SectionFillTiming;
+  attachmentAccess?: "EMPLOYEE" | "APPLICANT" | "BOTH" | "NONE"; // إتاحة عرض/تحميل المرفق في بيانات الطلب
 }
 
 /**
@@ -106,6 +111,9 @@ export interface ProcedureLink {
 /** ظهور قسم النموذج: لمقدم الطلب، أم إجراء داخلي لا يظهر له. الافتراضي APPLICANT. */
 export type FormSectionAudience = "APPLICANT" | "INTERNAL";
 
+/** توقيت تعبئة القسم المرتبط بإجراء: عند التقديم (الافتراضي) أو عند مرحلته. */
+export type SectionFillTiming = "ON_SUBMIT" | "AT_STAGE";
+
 export interface FormSection {
   id: string;
   title: string;
@@ -115,6 +123,7 @@ export interface FormSection {
   isActive?: boolean;
   procedureLink?: ProcedureLink;
   audience?: FormSectionAudience;
+  fillTiming?: SectionFillTiming;
   fields: FormField[];
 }
 
@@ -333,11 +342,13 @@ export interface ParsedService {
   userGuideUrlEn?: string;
   tagsEn?: string[];
   serviceLanguage?: string;
+  slaAgreementUrl?: string;
   beneficiarySubTypes?: string;
   serviceSteps?: ServiceStepItem[];
   attachments?: ServiceAttachmentItem[];
   faqs?: ServiceFaqItem[];
   termsDetails?: ServiceTermItem[];
+  termsFile?: { fileName: string; mimeType: string; size: number } | null;
   formSchema: FormStep[];
   businessRules: BusinessRule[];
   workflowSteps: WorkflowStepDef[];
@@ -350,6 +361,12 @@ export interface ParsedService {
   issueCertificate?: boolean;
   eligibilityRules?: ServiceEligibilityConfig;
   status: "DRAFT" | "PUBLISHED";
+  environment?: import("./environments").ServiceEnvironment;
+  qualityChecklist?: import("./launch-checklist").QualityChecklist;
+  letterTemplate?: import("./letter-template").LetterTemplateSettings;
+  outputs?: import("./service-outputs").ServiceOutputDef[];
+  launchedAt?: string | null;
+  isTemplate?: boolean;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -458,6 +475,7 @@ export interface EligibilityCheckItemResult {
   title: string;
   conditionText: string;
   passed: boolean;
+  status?: "PASSED" | "FAILED";
   details: string;
   source: string;
 }
@@ -492,6 +510,9 @@ export interface StageFormField {
   assignNextStage?: boolean; // optional dynamic assignment to selected employee
   visibleToBeneficiary?: boolean; // show this internal field value to external beneficiary (e.g. visit date)
   placeholder?: string;
+  readOnly?: boolean; // يعبأ من مصدر موثق ولا يعدل
+  prefillFrom?: string; // مفتاح حقل الطلب/التحقق
+  attachmentAccess?: "EMPLOYEE" | "APPLICANT" | "BOTH" | "NONE";
 }
 
 export interface StageFormSubmission {
@@ -533,6 +554,8 @@ export interface NotificationLogItem {
   audience: "BENEFICIARY" | "EMPLOYEE";
   recipientName: string;
   recipientTarget: string;
+  recipientUserId?: string;
+  environment?: string;
   channel: NotificationChannel;
   title: string;
   message: string;
@@ -638,10 +661,18 @@ export interface ParsedRequest {
   paymentInvoiceNo?: string | null;
   paymentStatus?: string | null;
   paymentRef?: string | null;
+  paymentReceiptNo?: string | null;
+  paymentMethod?: string | null;
+  environment?: string;
+  applicantUserId?: string;
+  isTrial?: boolean;
   paidAt?: string | null;
   certificateNumber?: string | null;
   certificateIssuedAt?: string | null;
   certificateExpiresAt?: string | null;
+  letterTemplate?: import("./letter-template").LetterTemplateSettings;
+  letterTemplateSnapshot?: { template: import("./letter-template").LetterTemplateSettings; data: Record<string, string> } | null;
+  issuedOutputs?: import("./service-outputs").IssuedOutput[];
   createdAt: string;
   updatedAt: string;
   logs?: Array<{

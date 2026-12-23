@@ -14,6 +14,9 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { StageFieldType, StageFormField } from "@/lib/types";
+import { parseStageFormSettings, type StageFormSettings } from "@/lib/stage-form-settings";
+import type { ProcedureFieldView } from "@/lib/procedure-form-fields";
+import EndorsementLetter from "@/components/EndorsementLetter";
 
 interface GroupOption {
   id: string;
@@ -26,6 +29,11 @@ interface StageFormBuilderProps {
   stageName: string;
   actorType?: string;
   initialSchemaJson?: string | null;
+  initialSettingsJson?: string | null;
+  transitions?: Array<{ actionCode: string; actionNameAr: string }>;
+  linkedSections?: Array<{ serviceName: string; sectionTitle: string; audience?: string; fillTiming?: string }>;
+  procedureFields?: ProcedureFieldView[];
+  letterPreview?: boolean;
   groups: GroupOption[];
   onSaved: () => Promise<void> | void;
 }
@@ -59,6 +67,11 @@ export default function StageFormBuilder({
   stageName,
   actorType,
   initialSchemaJson,
+  initialSettingsJson,
+  transitions = [],
+  linkedSections = [],
+  procedureFields = [],
+  letterPreview = false,
   groups,
   onSaved,
 }: StageFormBuilderProps) {
@@ -68,12 +81,16 @@ export default function StageFormBuilder({
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [settings, setSettings] = useState<StageFormSettings>(() => parseStageFormSettings(initialSettingsJson, actorType));
+  const isBeneficiaryForm = settings.filler === "BENEFICIARY";
+  const updateSettings = (patch: Partial<StageFormSettings>) => { setSettings((s) => ({ ...s, ...patch })); setDirty(true); setSavedMsg(null); };
 
   useEffect(() => {
     setFields(parseSchema(initialSchemaJson));
+    setSettings(parseStageFormSettings(initialSettingsJson, actorType));
     setDirty(false);
     setSavedMsg(null);
-  }, [stageId, initialSchemaJson]);
+  }, [stageId, initialSchemaJson, initialSettingsJson, actorType]);
 
   const updateField = (idx: number, patch: Partial<StageFormField>) => {
     setFields((prev) =>
@@ -235,6 +252,7 @@ export default function StageFormBuilder({
         body: JSON.stringify({
           id: stageId,
           stageFormSchema: fields,
+          stageFormSettings: settings,
         }),
       });
       if (res.ok) {
@@ -253,16 +271,12 @@ export default function StageFormBuilder({
         <div>
           <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
             <ClipboardList className="w-4 h-4 text-[#1B8354]" />
-            3. نموذج بيانات المرحلة (
-            {actorType === "APPLICANT" || actorType === "BENEFICIARY"
-              ? "اختياري للمستفيد"
-              : "اختياري للموظف"}
-            )
+            3. نموذج بيانات المرحلة ({isBeneficiaryForm ? "للمستفيد" : "للموظف"})
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            {actorType === "APPLICANT" || actorType === "BENEFICIARY"
-              ? `حقول إضافية يعبّئها المستفيد داخل مرحلة «${stageName}» عند استكمال الطلب أو إعادة إرساله.`
-              : `حقول إضافية يعبّئها الموظف داخل مرحلة «${stageName}» مثل: تحديد موعد زيارة، اختيار مفتش، أو تعبئة تقرير معاينة.`}
+            {isBeneficiaryForm
+              ? `حقول يعبّئها المستفيد أثناء الإجراء داخل مرحلة «${stageName}» عند وصول الطلب إليها، وتصل الموظف التالي.`
+              : `حقول يعبّئها موظف المرحلة داخل مرحلة «${stageName}» مثل: تحديد موعد زيارة، اختيار مفتش، أو تعبئة تقرير معاينة.`}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -286,6 +300,72 @@ export default function StageFormBuilder({
         </div>
       </div>
 
+      <div className="px-4 py-3 bg-white border-b border-slate-200 flex flex-wrap items-center gap-3 text-[11px]">
+        <span className="font-bold text-slate-800">نوع النموذج:</span>
+        <select value={settings.formType} onChange={(e) => updateSettings({ formType: e.target.value as StageFormSettings["formType"] })} className="px-2.5 py-1 rounded border border-emerald-300 bg-[#F0F7F4] font-semibold">
+          <option value="STAGE">نموذج مرحلة فقط</option>
+          <option value="PROCEDURE">نموذج مرتبط بإجراء فقط</option>
+          <option value="BOTH">الاثنان معًا</option>
+        </select>
+        <span className="font-bold text-slate-800">من يعبّئ النموذج:</span>
+        <select value={settings.filler} onChange={(e) => updateSettings({ filler: e.target.value as StageFormSettings["filler"] })} className="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold">
+          <option value="EMPLOYEE">موظف المرحلة</option>
+          <option value="BENEFICIARY">المستفيد أثناء الإجراء</option>
+        </select>
+        <span className="text-slate-500">ظهور النموذج:</span>
+        <select value={settings.audience} onChange={(e) => updateSettings({ audience: e.target.value as StageFormSettings["audience"] })} className="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold">
+          <option value="APPLICANT">يظهر لمقدم الطلب</option>
+          <option value="INTERNAL">إجراء داخلي (لا يظهر لمقدم الطلب)</option>
+        </select>
+        <span className="text-slate-500">توقيت التعبئة:</span>
+        <select value={settings.fillTiming} onChange={(e) => updateSettings({ fillTiming: e.target.value as StageFormSettings["fillTiming"] })} className="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold">
+          <option value="AT_STAGE">يُعبَّأ عند مرحلته</option>
+          <option value="ON_SUBMIT">يُعبَّأ عند التقديم</option>
+        </select>
+        <span className="text-slate-500">القرار المرتبط (اختياري):</span>
+        <select value={settings.actionCode || ""} onChange={(e) => updateSettings({ actionCode: e.target.value || undefined })} className="px-2.5 py-1 rounded border border-emerald-300 bg-[#F0F7F4] font-semibold">
+          <option value="">كل إجراءات المرحلة</option>
+          {transitions.map((t) => <option key={t.actionCode} value={t.actionCode}>{t.actionNameAr}</option>)}
+        </select>
+      </div>
+      {settings.formType !== "STAGE" && linkedSections.length > 0 && (
+        <div className="px-4 py-2.5 bg-[#F0F7F4] border-b border-emerald-100 text-[11px] space-y-1">
+          <span className="font-bold text-[#146C43]">أقسام نموذج الخدمة المرتبطة بهذه المرحلة:</span>
+          {linkedSections.map((s, i) => (
+            <div key={i} className="text-slate-700">• {s.serviceName} — قسم «{s.sectionTitle}» ({s.audience === "INTERNAL" ? "إجراء داخلي" : "يظهر لمقدم الطلب"}، {s.fillTiming === "AT_STAGE" ? "يُعبَّأ عند مرحلته" : "يُعبَّأ عند التقديم"})</div>
+          ))}
+        </div>
+      )}
+      {settings.formType === "PROCEDURE" && (
+        <div className="px-4 py-3 bg-[#F8FAF9] border-b border-slate-200 space-y-3">
+          <div>
+            <div className="font-extrabold text-slate-900 text-xs">نموذج مرتبط بإجراء — الحقول التي تصل هذه المرحلة ({procedureFields.length})</div>
+            <p className="text-[11px] text-slate-500 mt-0.5">تُعرض هنا في الإعداد كما تصل الموظف في تنفيذ الطلب متراكمة للقراءة فقط، ولا تُعبَّأ من جديد في هذه المرحلة.</p>
+          </div>
+          {procedureFields.length === 0 ? (
+            <div className="p-4 rounded-lg border border-dashed border-slate-300 text-center text-slate-500 text-xs">لا حقول مرتبطة بإجراءات هذه المرحلة بعد. اربط قسمًا من نموذج الخدمة بإجراء هذه المرحلة، أو اجعل نموذج مرحلة سابقة مرتبطًا بإجراء يصل إليها.</div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {procedureFields.map((f) => (
+                <div key={f.key} className="p-3 rounded-xl border border-slate-200 bg-white space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800 text-xs">{f.label}{f.required && <span className="text-rose-600"> *</span>}</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-bold">قراءة فقط</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500">{f.source}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {(letterPreview || ["projectName","projectLocation","addresseeTitle","recommendation"].every((k) => fields.some((f) => f.key === k))) && (
+        <div className="px-4 py-3 bg-white border-b border-slate-200 space-y-2">
+          <div className="font-extrabold text-slate-900 text-xs">معاينة الخطاب في إعداد هذه المرحلة — بيانات تجريبية للمعاينة فقط</div>
+          <p className="text-[11px] text-slate-500">الخطاب قالب مربوط بالنموذج لا ملف مرفوع: يقرأ قيم الحقول الستة وبيانات الطلب، فيتحدث في تنفيذ الطلب مع التعبئة.</p>
+          <EndorsementLetter d={{ preview: true, addresseeTitle: "المسمى الوظيفي للمخاطب (تجريبي)", fundingEntity: "الجهة التمويلية (تجريبي)", coopName: "اسم التعاونية (تجريبي)", registrationNumber: "000000", requestNumber: "تجريبي", projectName: "اسم المشروع (تجريبي)", projectLocation: "موقع المشروع (تجريبي)", licenseNumber: "0000", licenseDate: "تاريخ الترخيص (تجريبي)" }} />
+        </div>
+      )}
       {/* Quick Templates Bar */}
       <div className="px-4 py-2.5 bg-emerald-50/50 border-b border-emerald-100 flex flex-wrap items-center gap-2">
         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#146C43]">
@@ -323,9 +403,9 @@ export default function StageFormBuilder({
       )}
 
       <div className="p-4 space-y-3">
-        {fields.length === 0 ? (
+        {fields.length === 0 && !(settings.formType === "PROCEDURE" && procedureFields.length > 0) ? (
           <div className="p-5 rounded-lg border border-dashed border-slate-300 text-center text-slate-400 text-xs">
-            لا توجد حقول إضافية لهذه المرحلة حالياً (ستظهر للموظف أزرار الإجراءات وحقل التعليق فقط). يمكنك إضافة حقل أو استخدام قالب جاهز بالأعلى.
+            {isBeneficiaryForm ? "لا توجد حقول في نموذج المستفيد لهذه المرحلة حالياً. أضف حقلًا ليعبّئه المستفيد عند وصول الطلب إليها." : "لا توجد حقول إضافية لهذه المرحلة حالياً (ستظهر للموظف أزرار الإجراءات وحقل التعليق فقط). يمكنك إضافة حقل أو استخدام قالب جاهز بالأعلى."}
           </div>
         ) : (
           fields.map((fld, idx) => (

@@ -5,9 +5,11 @@ import { packFormSchema, unpackFormSchema } from "@/lib/rules-engine";
 import { buildServiceDiffDetails, recordAuditLog } from "@/lib/audit-logger";
 import { serviceSetupDataFromBody } from "@/lib/service-fields";
 import { validateProcedureLinks } from "@/lib/procedure-link";
+import { identityFromRequest } from "@/lib/demo-identity";
+import { validateNationalityBindings } from "@/lib/general-rules-helper";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
@@ -21,7 +23,8 @@ export async function GET(
     },
   });
 
-  if (!service) {
+  // القالب لا يظهر للمستفيدين في صفحة العرض العامة؛ معاينة الإدارة تبقى متاحة
+  if (!service || (service.isTemplate && identityFromRequest(req).role !== "ADMIN")) {
     return NextResponse.json({ error: "الخدمة غير موجودة" }, { status: 404 });
   }
 
@@ -34,7 +37,13 @@ export async function PUT(
 ) {
   try {
     const { id } = await context.params;
+    const user = identityFromRequest(request);
+    if (user.role !== "ADMIN") {
+      return NextResponse.json({ error: "تعديل إعداد الخدمة من صلاحية مسؤول النظام." }, { status: 403 });
+    }
     const body = await request.json();
+    const natError = validateNationalityBindings(body.eligibilityRules);
+    if (natError) return NextResponse.json({ error: natError }, { status: 400 });
 
     const existing = await prisma.service.findUnique({ where: { id } });
     if (!existing) {
@@ -53,6 +62,22 @@ export async function PUT(
       : [];
     const linkError = validateProcedureLinks(effectiveFormSchema, linkStages);
     if (linkError) return NextResponse.json({ error: linkError }, { status: 400 });
+
+    if (body.code && body.code !== existing.code) {
+      const dup = await prisma.service.findUnique({ where: { code: body.code } });
+      if (dup) {
+        return NextResponse.json(
+          { error: `كود الخدمة «${body.code}» مستخدم أصلًا لخدمة «${dup.name}». اختر كودًا آخر.` },
+          { status: 409 }
+        );
+      }
+    }
+    if (existing.status === "DRAFT" && body.status === "PUBLISHED") {
+      return NextResponse.json(
+        { error: "لا تُنشر الخدمة من شاشة الإعداد. الإطلاق يتم من شاشة الإطلاق بعد اكتمال البطاقة وإجراءات الجودة." },
+        { status: 400 }
+      );
+    }
 
     const updated = await prisma.service.update({
       where: { id },
@@ -110,8 +135,8 @@ export async function PUT(
       entityId: updated.id,
       entityName: updated.name,
       action: "UPDATE",
-      actorName: body.actorName,
-      actorEmail: body.actorEmail,
+      actorName: user.name,
+      actorEmail: user.email,
       summary: `تعديل الخدمة والنموذج (الإصدار v${updated.version}) — ${details.length} تغيير`,
       details,
     });

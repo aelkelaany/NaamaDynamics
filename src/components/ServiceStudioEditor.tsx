@@ -47,6 +47,12 @@ import { CopyFormModal } from "./CopyFormModal";
 import { AdvancedRulesEditor } from "./AdvancedRulesEditor";
 import { ServiceEligibilityEditor } from "./ServiceEligibilityEditor";
 import { readAdminSession } from "./AdminAuthGate";
+import EndorsementLetter from "./EndorsementLetter";
+import { DEFAULT_LETTER_TEMPLATE, LETTER_VARIABLES, normalizeLetterTemplate, type LetterTemplateSettings } from "@/lib/letter-template";
+import { ServicePreviewModal } from "./ServicePreviewModal";
+import { DEFAULT_SCHEDULING, normalizeScheduling, type SchedulingConfig } from "@/lib/scheduling";
+
+interface OutputConfigItem { id: string; name: string; type: string; stageCode: string; numberPrefix: string; serialDigits: number; validityDays: number; notifyBeforeDays: number; title: string; body: string; signatoryTitle: string; }
 
 interface ConnectorOption {
   id: string;
@@ -124,6 +130,7 @@ interface ServiceSetupState {
   descriptionEn: string;
   overviewEn: string;
   responseTime: string;
+  slaAgreementUrl: string;
   launchDate: string;
   tagsEnText: string;
   serviceLanguage: string;
@@ -159,6 +166,7 @@ const DEFAULT_SETUP: ServiceSetupState = {
   descriptionEn: "",
   overviewEn: "",
   responseTime: "فوري",
+  slaAgreementUrl: "",
   launchDate: "",
   tagsEnText: "",
   serviceLanguage: "",
@@ -205,6 +213,10 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
   const isEdit = Boolean(activeServiceId);
 
   const [activeTab, setActiveTab] = useState<"card" | "form" | "rules" | "workflow">("card");
+  useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (tab === "form" || tab === "rules" || tab === "workflow" || tab === "card") setActiveTab(tab);
+  }, []);
   const [connectors, setConnectors] = useState<ConnectorOption[]>([]);
   const [systems, setSystems] = useState<
     Array<{
@@ -269,7 +281,11 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
   const [slaDuration, setSlaDuration] = useState("3-5 أيام");
   const [fees, setFees] = useState("مجاناً");
   const [issueCertificate, setIssueCertificate] = useState(true);
-  const [status, setStatus] = useState<"PUBLISHED" | "DRAFT">("PUBLISHED");
+  const [letterTemplate, setLetterTemplate] = useState<LetterTemplateSettings>(DEFAULT_LETTER_TEMPLATE);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [outputs, setOutputs] = useState<OutputConfigItem[]>([]);
+  const [scheduling, setScheduling] = useState<SchedulingConfig>(DEFAULT_SCHEDULING);
+  const [status, setStatus] = useState<"PUBLISHED" | "DRAFT">("DRAFT");
   const [setup, setSetup] = useState<ServiceSetupState>(DEFAULT_SETUP);
   const setSetupField = <K extends keyof ServiceSetupState>(key: K, value: ServiceSetupState[K]) =>
     setSetup((prev) => ({ ...prev, [key]: value }));
@@ -281,6 +297,9 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
   const [attachments, setAttachments] = useState<ServiceAttachmentItem[]>([
     { descriptionAr: "صورة الهوية الوطنية أو السجل التجاري ساري المفعول", descriptionEn: "", sortOrder: 1, isActive: true, isRequired: true },
   ]);
+  const [termsFile, setTermsFile] = useState<{ fileName: string; mimeType: string; size: number } | null>(null);
+  const [pendingTermsFile, setPendingTermsFile] = useState<File | null>(null);
+  const [removeTermsFile, setRemoveTermsFile] = useState(false);
   const [serviceSteps, setServiceSteps] = useState<ServiceStepItem[]>([]);
   const [faqs, setFaqs] = useState<ServiceFaqItem[]>([]);
 
@@ -369,6 +388,9 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
           setSlaDuration(s.slaDuration);
           setFees(s.fees);
           setIssueCertificate(s.issueCertificate ?? true);
+          setLetterTemplate(normalizeLetterTemplate(s.letterTemplate));
+          setOutputs(Array.isArray((s as unknown as { outputs?: OutputConfigItem[] }).outputs) ? (s as unknown as { outputs: OutputConfigItem[] }).outputs : []);
+          setScheduling(normalizeScheduling((s as unknown as { scheduling?: unknown }).scheduling));
           setStatus(s.status);
           setTermsDetails(
             s.termsDetails && s.termsDetails.length > 0
@@ -380,6 +402,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
               ? s.attachments
               : s.requiredDocs.map((d, i) => ({ descriptionAr: d, descriptionEn: "", sortOrder: i + 1, isActive: true, isRequired: true }))
           );
+          setTermsFile(s.termsFile ?? null);
           setServiceSteps(s.serviceSteps || []);
           setFaqs(s.faqs || []);
           setSetup({
@@ -390,6 +413,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
             descriptionEn: s.descriptionEn || "",
             overviewEn: s.overviewEn || "",
             responseTime: s.responseTime || "",
+            slaAgreementUrl: s.slaAgreementUrl || "",
             launchDate: s.launchDate || "",
             tagsEnText: (s.tagsEn || []).join(", "),
             serviceLanguage: s.serviceLanguage || "",
@@ -754,6 +778,9 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
         slaDuration,
         fees,
         issueCertificate,
+        letterTemplate,
+        outputs,
+        scheduling,
         status,
         nameEn: setup.nameEn.trim(),
         parentServiceId: setup.parentServiceId,
@@ -762,6 +789,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
         descriptionEn: setup.descriptionEn.trim(),
         overviewEn: setup.overviewEn.trim(),
         responseTime: setup.responseTime.trim(),
+        slaAgreementUrl: setup.slaAgreementUrl.trim(),
         launchDate: setup.launchDate.trim(),
         tagsEn: setup.tagsEnText.split(",").map((t) => t.trim()).filter(Boolean),
         serviceLanguage: setup.serviceLanguage.trim(),
@@ -818,6 +846,24 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
       }
 
       const saved = (await res.json()) as ParsedService;
+      // ملف الشروط والأحكام: يُرفع/يُحذف بعد حفظ الخدمة ليُربط بمعرفها
+      if (pendingTermsFile) {
+        const fd = new FormData();
+        fd.append("file", pendingTermsFile);
+        const up = await fetch(`/api/services/${saved.id}/terms-file`, { method: "POST", body: fd });
+        if (up.ok) {
+          const data = await up.json();
+          setTermsFile(data.termsFile);
+          setPendingTermsFile(null);
+          setRemoveTermsFile(false);
+        } else {
+          const err = await up.json().catch(() => ({}));
+          alert(err.error || "حُفظت الخدمة لكن تعذر رفع ملف الشروط والأحكام");
+        }
+      } else if (removeTermsFile) {
+        const del = await fetch(`/api/services/${saved.id}/terms-file`, { method: "DELETE" });
+        if (del.ok) { setTermsFile(null); setRemoveTermsFile(false); }
+      }
       setActiveServiceId(saved.id);
       setCode(saved.code);
       setSavedNotice(saved.id);
@@ -845,6 +891,17 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
 
   return (
     <div>
+      {previewOpen && (
+        <ServicePreviewModal
+          onClose={() => setPreviewOpen(false)}
+          draft={{
+            name, code, description, overview, processingMechanism, fees,
+            responseTime: setup.responseTime, serviceLanguage: setup.serviceLanguage,
+            tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
+            terms: termsDetails, serviceSteps, attachments, faqs, formSchema,
+          }}
+        />
+      )}
       {/* Sticky Editor Top Bar */}
       <section className="bg-[#182A36] text-white border-b border-slate-700">
         <div className="max-w-[1360px] mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -882,6 +939,21 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </Link>
               </>
             )}
+            {(savedNotice || activeServiceId) && status !== "PUBLISHED" && (
+              <Link
+                href={`/admin/services/${savedNotice || activeServiceId}/launch`}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-emerald-300 text-emerald-200 text-xs font-semibold hover:bg-white/10 transition"
+              >
+                الانتقال لشاشة الإطلاق
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition"
+            >
+              معاينة كمستفيد قبل الحفظ
+            </button>
             <button
               type="button"
               disabled={saving}
@@ -889,7 +961,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#1B8354] hover:bg-[#146C43] text-white text-xs font-bold shadow-xs transition cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              {saving ? "جاري الحفظ..." : "حفظ ونشر الخدمة"}
+              {saving ? "جاري الحفظ..." : isEdit ? "حفظ التعديلات" : "حفظ كمسودة"}
             </button>
           </div>
         </div>
@@ -960,7 +1032,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="sm:col-span-2">
-                    <label className="block font-semibold text-slate-700 mb-1.5">اسم الخدمة *</label>
+                    <label className="block font-semibold text-slate-700 mb-1.5">الاسم بالعربية *</label>
                     <input
                       value={name}
                       onChange={(e) => setName(e.target.value)}
@@ -969,7 +1041,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1.5">رمز الخدمة</label>
+                    <label className="block font-semibold text-slate-700 mb-1.5">كود الخدمة *</label>
                     <input
                       value={code}
                       onChange={(e) => setCode(e.target.value)}
@@ -979,7 +1051,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1.5">الاسم بالإنجليزية</label>
+                  <label className="block font-semibold text-slate-700 mb-1.5">الاسم بالإنجليزية *</label>
                   <input
                     value={setup.nameEn}
                     onChange={(e) => setSetupField("nameEn", e.target.value)}
@@ -990,7 +1062,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1.5">وصف الخدمة</label>
+                  <label className="block font-semibold text-slate-700 mb-1.5">الوصف المختصر بالعربية</label>
                   <textarea
                     rows={2}
                     value={description}
@@ -1013,7 +1085,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1.5">الوصف التفصيلي بالعربية</label>
+                  <label className="block font-semibold text-slate-700 mb-1.5">الوصف التفصيلي بالعربية *</label>
                   <textarea
                     rows={3}
                     value={overview}
@@ -1024,7 +1096,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1.5">الوصف التفصيلي بالإنجليزية</label>
+                  <label className="block font-semibold text-slate-700 mb-1.5">الوصف التفصيلي بالإنجليزية *</label>
                   <textarea
                     rows={3}
                     value={setup.overviewEn}
@@ -1150,6 +1222,16 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                     />
                   </div>
                   <div>
+                    <label className="block font-semibold text-slate-700 mb-1.5">رابط اتفاقية مستوى الخدمة</label>
+                    <input
+                      value={setup.slaAgreementUrl}
+                      onChange={(e) => setSetupField("slaAgreementUrl", e.target.value)}
+                      placeholder="https://..."
+                      dir="ltr"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left"
+                    />
+                  </div>
+                  <div>
                     <label className="block font-semibold text-slate-700 mb-1.5">لغة الخدمة</label>
                     <input
                       value={setup.serviceLanguage}
@@ -1177,32 +1259,42 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                   </div>
                   {termsDetails.map((t, i) => (
                     <div key={i} className="p-3 rounded-lg border border-slate-200 space-y-2">
-                      <div className="flex items-center gap-2">
-                        <input
-                          value={t.descriptionAr}
-                          onChange={(e) =>
-                            setTermsDetails((prev) => prev.map((x, idx) => (idx === i ? { ...x, descriptionAr: e.target.value } : x)))
-                          }
-                          placeholder="وصف شرط الخدمة بالعربية..."
-                          className="flex-1 px-3 py-2 rounded-lg border border-slate-300"
-                        />
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">بند الشروط بالعربية</label>
+                          <textarea
+                            value={t.descriptionAr}
+                            onChange={(e) =>
+                              setTermsDetails((prev) => prev.map((x, idx) => (idx === i ? { ...x, descriptionAr: e.target.value } : x)))
+                            }
+                            placeholder="وصف بند الشروط والأحكام بالعربية..."
+                            rows={3}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-300 leading-relaxed"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">Terms clause in English</label>
+                          <textarea
+                            value={t.descriptionEn}
+                            onChange={(e) =>
+                              setTermsDetails((prev) => prev.map((x, idx) => (idx === i ? { ...x, descriptionEn: e.target.value } : x)))
+                            }
+                            placeholder="Terms and conditions clause in English..."
+                            dir="ltr"
+                            rows={3}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left leading-relaxed"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex justify-end">
                         <button
                           type="button"
                           onClick={() => setTermsDetails((prev) => prev.filter((_, idx) => idx !== i))}
-                          className="p-2 text-rose-500 hover:bg-rose-50 rounded cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-1 text-rose-500 hover:bg-rose-50 rounded cursor-pointer font-semibold"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Trash2 className="w-4 h-4" /> حذف البند
                         </button>
                       </div>
-                      <input
-                        value={t.descriptionEn}
-                        onChange={(e) =>
-                          setTermsDetails((prev) => prev.map((x, idx) => (idx === i ? { ...x, descriptionEn: e.target.value } : x)))
-                        }
-                        placeholder="وصف شرط الخدمة بالإنجليزية..."
-                        dir="ltr"
-                        className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left"
-                      />
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <div>
                           <label className="block font-semibold text-slate-700 mb-1">ترتيب شرط الخدمة</label>
@@ -1241,6 +1333,48 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                       </label>
                     </div>
                   ))}
+                  <div className="p-4 rounded-lg border border-dashed border-emerald-300 bg-[#F7FAF8] space-y-2.5">
+                    <div className="font-bold text-slate-900 text-sm">ملف الشروط والأحكام (PDF) — اختياري</div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      يمكن الاكتفاء ببنود الشروط أعلاه، أو رفع ملف PDF، أو الجمع بينهما؛ ويظهر الملف
+                      للمستفيد في خطوة الشروط والأحكام وتبويب الشروط ببطاقة الخدمة. الصيغة المسموحة PDF
+                      فقط ويُتحقق من محتوى الملف، والحد الأقصى 5 ميجابايت.
+                    </p>
+                    {(pendingTermsFile || (termsFile && !removeTermsFile)) && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-800">
+                        <FileText className="w-4 h-4 text-[#1B8354]" />
+                        <span dir="ltr">{pendingTermsFile ? pendingTermsFile.name : termsFile?.fileName}</span>
+                        <span className="text-slate-500">
+                          {pendingTermsFile ? "سيُرفع عند حفظ الخدمة" : `${Math.max(1, Math.round((termsFile?.size || 0) / 1024))} KB`}
+                        </span>
+                        {termsFile && !pendingTermsFile && activeServiceId && (
+                          <a href={`/api/services/${activeServiceId}/terms-file`} target="_blank" rel="noreferrer" className="text-[#1B8354] inline-flex items-center gap-1">
+                            عرض الملف <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => { setPendingTermsFile(null); if (termsFile) setRemoveTermsFile(true); }}
+                          className="text-rose-600 hover:bg-rose-50 px-2 py-1 rounded cursor-pointer"
+                        >
+                          حذف الملف
+                        </button>
+                      </div>
+                    )}
+                    <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#1B8354] text-white text-xs font-bold cursor-pointer hover:bg-[#146C43]">
+                      {termsFile || pendingTermsFile ? "استبدال ملف الشروط" : "رفع ملف الشروط PDF"}
+                      <input
+                        type="file"
+                        accept="application/pdf,.pdf"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) { setPendingTermsFile(file); setRemoveTermsFile(false); }
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -1252,7 +1386,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                   </h3>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
-                      النظام الرئيسي (أنظمة الوزارة)
+                      نظام الخدمة *
                     </label>
                     <select
                       value={systemId}
@@ -1291,13 +1425,13 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                     </div>
                   )}
                                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1">الخدمة الرئيسية</label>
+                    <label className="block font-semibold text-slate-700 mb-1">الخدمة الرئيسية *</label>
                     <select
                       value={setup.parentServiceId}
                       onChange={(e) => setSetupField("parentServiceId", e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white"
                     >
-                      <option value="">-- بدون خدمة رئيسية --</option>
+                      <option value="">-- اختر الخدمة الرئيسية --</option>
                       {parentServices
                         .filter((x) => x.id !== activeServiceId)
                         .map((x) => (
@@ -1316,7 +1450,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1">التصنيف</label>
+                    <label className="block font-semibold text-slate-700 mb-1">التصنيف *</label>
                     <input
                       value={setup.classification}
                       onChange={(e) => setSetupField("classification", e.target.value)}
@@ -1377,16 +1511,161 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                   </label>
                 </div>
 
+
+                <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+                  <h3 className="font-bold text-slate-900 text-sm">إعدادات قالب الخطاب</h3>
+                  <p className="text-[11px] text-slate-500">تُحفظ مع الخدمة وتنعكس في معاينة الخطاب وإصداره وطباعته. الخطاب الصادر يحتفظ بلقطة القالب وقت إصداره فلا يتغير بتعديل لاحق.</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">عنوان الخطاب</label>
+                      <input value={letterTemplate.title} onChange={(e) => setLetterTemplate({ ...letterTemplate, title: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">اسم الجهة في الترويسة</label>
+                      <input value={letterTemplate.headerOrg} onChange={(e) => setLetterTemplate({ ...letterTemplate, headerOrg: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">المسمى الوظيفي للموقّع</label>
+                      <input value={letterTemplate.signerTitle} onChange={(e) => setLetterTemplate({ ...letterTemplate, signerTitle: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">بادئة الترقيم (اختيارية)</label>
+                        <input value={letterTemplate.numberPrefix} onChange={(e) => setLetterTemplate({ ...letterTemplate, numberPrefix: e.target.value })} placeholder="مثال: MEWA-" dir="ltr" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left" />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">أرقام التسلسل بعد السنة</label>
+                        <input type="number" min={1} max={12} value={letterTemplate.sequenceDigits} onChange={(e) => setLetterTemplate({ ...letterTemplate, sequenceDigits: Number(e.target.value) || 6 })} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                      </div>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">نص متن الخطاب (بمتغيرات)</label>
+                    <textarea rows={5} value={letterTemplate.body} onChange={(e) => setLetterTemplate({ ...letterTemplate, body: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300 leading-7" />
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      <span className="text-[11px] text-slate-500 font-bold">المتغيرات المتاحة — اضغط لإدراجها:</span>
+                      {LETTER_VARIABLES.map((v) => (
+                        <button key={v.key} type="button" title={v.label}
+                          onClick={() => setLetterTemplate({ ...letterTemplate, body: `${letterTemplate.body} {{${v.key}}}` })}
+                          className="px-2 py-0.5 rounded-full bg-[#F0F7F4] border border-emerald-200 text-[#146C43] text-[11px] font-bold cursor-pointer">
+                          {v.label} <span dir="ltr">{`{{${v.key}}}`}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-4">
+                    {([["showSeal", "إظهار الختم"], ["showQr", "إظهار QR"], ["showCertText", "إظهار نص التصديق الرقمي"]] as const).map(([key, label]) => (
+                      <label key={key} className="flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" checked={letterTemplate[key]} onChange={(e) => setLetterTemplate({ ...letterTemplate, [key]: e.target.checked })} className="w-4 h-4 accent-[#1B8354]" />
+                        <span className="font-semibold text-slate-800">{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  {letterTemplate.showCertText && (
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">نص التصديق الرقمي</label>
+                      <textarea rows={2} value={letterTemplate.certText} onChange={(e) => setLetterTemplate({ ...letterTemplate, certText: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    <div className="font-bold text-slate-800">معاينة حية — بيانات تجريبية للمعاينة فقط</div>
+                    <EndorsementLetter d={{ preview: true, template: letterTemplate, addresseeTitle: "المسمى الوظيفي للمخاطب (تجريبي)", fundingEntity: "الجهة التمويلية (تجريبي)", coopName: "اسم التعاونية (تجريبي)", registrationNumber: "000000", requestNumber: "تجريبي", projectName: "اسم المشروع (تجريبي)", projectLocation: "موقع المشروع (تجريبي)", licenseNumber: "0000", licenseDate: "تاريخ الترخيص (تجريبي)", recommendation: "التوصية (تجريبي)", serviceName: name || "اسم الخدمة (تجريبي)" }} />
+                  </div>
+                </div>
+
+
+                <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-bold text-slate-900 text-sm">المخرجات المتعددة وصلاحيتها</h3>
+                    <button type="button" onClick={() => setOutputs([...outputs, { id: `out-${Date.now()}`, name: "", type: "خطاب", stageCode: "COMPLETED", numberPrefix: "", serialDigits: 6, validityDays: 365, notifyBeforeDays: 30, title: "", body: "", signatoryTitle: "" }])}
+                      className="px-3 py-1.5 rounded-lg bg-[#1B8354] text-white text-xs font-bold">إضافة مخرج</button>
+                  </div>
+                  <p className="text-[11px] text-slate-500">كل مخرج يصدر حتميًا عند وصول الطلب لمرحلة إصداره (أو COMPLETED عند الاكتمال)، بترقيمه وصلاحيته وتنبيه انتهائه. بلا مخرجات هنا يبقى المخرج الواحد الحالي بقالب الخطاب.</p>
+                  {outputs.map((o, i) => (
+                    <div key={o.id} className="rounded-xl border border-slate-200 p-4 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div><label className="block font-semibold text-slate-700 mb-1">اسم المخرج</label>
+                          <input value={o.name} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">نوع المخرج</label>
+                          <input value={o.type} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, type: e.target.value } : x))} placeholder="خطاب / شهادة / تصريح" className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">مرحلة الإصدار (كود المرحلة أو COMPLETED)</label>
+                          <input value={o.stageCode} dir="ltr" onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, stageCode: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">بادئة الترقيم</label>
+                          <input value={o.numberPrefix} dir="ltr" onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, numberPrefix: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">أرقام التسلسل</label>
+                          <input type="number" min={1} max={12} value={o.serialDigits} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, serialDigits: Number(e.target.value) || 6 } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">مدة الصلاحية (يوم)</label>
+                          <input type="number" min={0} value={o.validityDays} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, validityDays: Number(e.target.value) || 0 } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">تنبيه قبل الانتهاء (يوم)</label>
+                          <input type="number" min={0} value={o.notifyBeforeDays} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, notifyBeforeDays: Number(e.target.value) || 0 } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">عنوان القالب (اختياري، وإلا قالب الخطاب)</label>
+                          <input value={o.title} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">الموقّع (اختياري)</label>
+                          <input value={o.signatoryTitle} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, signatoryTitle: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                      </div>
+                      <div><label className="block font-semibold text-slate-700 mb-1">متن القالب بمتغيرات (اختياري)</label>
+                        <textarea rows={3} value={o.body} onChange={(e) => setOutputs(outputs.map((x, j) => j === i ? { ...x, body: e.target.value } : x))} className="w-full px-3 py-2 rounded-lg border border-slate-300 leading-7" /></div>
+                      <button type="button" onClick={() => setOutputs(outputs.filter((_, j) => j !== i))} className="text-xs font-bold text-red-600">حذف المخرج</button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+                  <h3 className="font-bold text-slate-900 text-sm">جدولة المواعيد والحجز</h3>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={scheduling.enabled} onChange={(e) => setScheduling({ ...scheduling, enabled: e.target.checked })} className="w-4 h-4 accent-[#1B8354]" />
+                    <span className="font-semibold text-slate-800">تفعيل الجدولة لهذه الخدمة</span>
+                  </label>
+                  {scheduling.enabled && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div><label className="block font-semibold text-slate-700 mb-1">كود مرحلة الحجز</label>
+                          <input value={scheduling.stageCode} dir="ltr" onChange={(e) => setScheduling({ ...scheduling, stageCode: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-left" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">من الساعة</label>
+                          <input type="time" value={scheduling.startTime} onChange={(e) => setScheduling({ ...scheduling, startTime: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">إلى الساعة</label>
+                          <input type="time" value={scheduling.endTime} onChange={(e) => setScheduling({ ...scheduling, endTime: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">مدة الفترة (دقيقة)</label>
+                          <input type="number" min={5} value={scheduling.slotMinutes} onChange={(e) => setScheduling({ ...scheduling, slotMinutes: Number(e.target.value) || 60 })} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">سعة الفترة</label>
+                          <input type="number" min={1} value={scheduling.capacity} onChange={(e) => setScheduling({ ...scheduling, capacity: Number(e.target.value) || 1 })} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                        <div><label className="block font-semibold text-slate-700 mb-1">تذكير قبل الموعد (ساعة)</label>
+                          <input type="number" min={0} value={scheduling.reminderHours} onChange={(e) => setScheduling({ ...scheduling, reminderHours: Number(e.target.value) || 0 })} className="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"].map((label, d) => (
+                          <label key={d} className="flex items-center gap-1.5 cursor-pointer rounded-lg border border-slate-200 px-2.5 py-1.5">
+                            <input type="checkbox" checked={scheduling.workingDays.includes(d)}
+                              onChange={(e) => setScheduling({ ...scheduling, workingDays: e.target.checked ? [...scheduling.workingDays, d] : scheduling.workingDays.filter((x) => x !== d) })}
+                              className="w-4 h-4 accent-[#1B8354]" />
+                            <span className="font-semibold text-slate-800">{label}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" checked={scheduling.allowBeneficiaryChoice} onChange={(e) => setScheduling({ ...scheduling, allowBeneficiaryChoice: e.target.checked })} className="w-4 h-4 accent-[#1B8354]" />
+                        <span className="font-semibold text-slate-800">يتيح للمستفيد اختيار موعده (الافتراضي: الحجز بيد الموظف)</span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+
                 <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-3">
-                  <h3 className="font-bold text-slate-900 text-sm">حالة النشر</h3>
-                  <select
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value as "PUBLISHED" | "DRAFT")}
-                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 font-semibold"
-                  >
-                    <option value="PUBLISHED">منشورة (تظهر فوراً في بوابة نما)</option>
-                    <option value="DRAFT">مسودة (مخفية عن المستفيدين)</option>
-                  </select>
+                  <h3 className="font-bold text-slate-900 text-sm">حالة الخدمة والإطلاق</h3>
+                  <div className={`px-3 py-2.5 rounded-lg font-bold ${status === "PUBLISHED" ? "bg-[#1B8354] text-white" : "bg-amber-100 text-amber-800"}`}>
+                    {status === "PUBLISHED" ? "مطلقة (تظهر في دليل الخدمات)" : "مسودة — غير مطلقة (تُستعرض وتُجرَّب داخليًا فقط)"}
+                  </div>
+                  {activeServiceId ? (
+                    <div className="flex flex-wrap gap-2">
+                      <Link href={`/services/${activeServiceId}`} className="px-3 py-2 rounded-lg border border-[#1B8354] text-[#146C43] font-bold">استعراض البطاقة</Link>
+                      <Link href={`/services/${activeServiceId}/apply`} className="px-3 py-2 rounded-lg border border-slate-300 font-bold">تجربة الخدمة</Link>
+                      {status !== "PUBLISHED" && (
+                        <Link href={`/admin/services/${activeServiceId}/launch`} className="px-3 py-2 rounded-lg bg-[#1B8354] text-white font-bold">شاشة الإطلاق</Link>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-slate-500">تُحفظ الخدمة مسودة أولًا، ثم تُستعرض وتُجرَّب، ويتم الإطلاق من شاشة الإطلاق بعد اكتمال البطاقة وإجراءات الجودة.</p>
+                  )}
                   <label className="flex items-center gap-3 p-3 rounded-lg border border-slate-200 hover:border-[#1B8354] cursor-pointer">
                     <input
                       type="checkbox"
@@ -1877,7 +2156,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                         const linkedStage = wfStages.find((st) => st.code === link?.stageCode);
                         return (
                           <div className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-md bg-white border border-slate-200">
-                            <span className="font-bold text-slate-800">نوع نموذج القسم:</span>
+                            <span className="font-bold text-slate-800">نوع نموذج القسم:</span><span className="text-[11px] text-slate-500">(نموذج مرحلة أو مرتبط بإجراء أو الاثنان معًا يضبط من شاشة المرحلة)</span>
                             <select
                               value={isProcedure ? "PROCEDURE" : "REQUEST"}
                               onChange={(e) =>
@@ -1910,6 +2189,17 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                               <option value="APPLICANT">يظهر لمقدم الطلب</option>
                               <option value="INTERNAL">إجراء داخلي (لا يظهر لمقدم الطلب)</option>
                             </select>
+                            {isProcedure && (<>
+                            <span className="text-[11px] text-slate-500">توقيت التعبئة:</span>
+                            <select
+                              value={sec.fillTiming === "AT_STAGE" ? "AT_STAGE" : "ON_SUBMIT"}
+                              onChange={(e) => updateSection(stepIdx, secIdx, { fillTiming: e.target.value as "ON_SUBMIT" | "AT_STAGE" })}
+                              className="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold"
+                            >
+                              <option value="ON_SUBMIT">يُعبَّأ عند التقديم</option>
+                              <option value="AT_STAGE">يُعبَّأ عند مرحلته</option>
+                            </select>
+                            </>)}
                             {isProcedure && (
                               <>
                                 <span className="text-[11px] text-slate-500">مرحلة الإجراء:</span>
@@ -2021,6 +2311,19 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                                 : "bg-amber-50/30 border-dashed border-amber-300 opacity-75"
                             }`}
                           >
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span className="text-slate-500 font-bold">تجاوز الحقل (اختياري، يرث قسمه):</span>
+                              <select value={fld.audienceOverride || ""} onChange={(e) => updateField(stepIdx, secIdx, fldIdx, { audienceOverride: (e.target.value || undefined) as never })} className="px-2 py-1 rounded border border-slate-300 bg-white font-semibold">
+                                <option value="">الظهور: يرث القسم</option>
+                                <option value="APPLICANT">الظهور: لمقدم الطلب</option>
+                                <option value="INTERNAL">الظهور: داخلي</option>
+                              </select>
+                              <select value={fld.fillTimingOverride || ""} onChange={(e) => updateField(stepIdx, secIdx, fldIdx, { fillTimingOverride: (e.target.value || undefined) as never })} className="px-2 py-1 rounded border border-slate-300 bg-white font-semibold">
+                                <option value="">التعبئة: يرث القسم</option>
+                                <option value="ON_SUBMIT">التعبئة: عند التقديم</option>
+                                <option value="AT_STAGE">التعبئة: عند مرحلته</option>
+                              </select>
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
                               {/* Order & Label */}
                               <div className="sm:col-span-3 flex items-center gap-2">
@@ -2210,6 +2513,17 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                               </div>
                             </div>
 
+                            {fld.type === "file" && (
+                              <div className="px-3 py-2 rounded-lg bg-[#F0F7F4] border border-emerald-200 flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] font-bold text-[#146C43]">إتاحة عرض وتحميل المرفق في بيانات الطلب:</span>
+                                <select value={fld.attachmentAccess || "BOTH"} onChange={(e) => updateField(stepIdx, secIdx, fldIdx, { attachmentAccess: e.target.value as never })} className="px-2.5 py-1 rounded border border-emerald-300 bg-white font-semibold text-[11px]">
+                                  <option value="BOTH">للموظف ومقدم الطلب</option>
+                                  <option value="EMPLOYEE">للموظف فقط</option>
+                                  <option value="APPLICANT">لمقدم الطلب فقط</option>
+                                  <option value="NONE">لا أحد</option>
+                                </select>
+                              </div>
+                            )}
                             {/* Duplicate Prevention Option (Only when parent section is Repeatable) */}
                             {sec.isRepeatable && fld.type !== "integration_display" && (
                               <div className="px-3 py-2 rounded-lg bg-amber-50/70 border border-amber-200/80 flex flex-wrap items-center justify-between gap-2">
@@ -2779,37 +3093,32 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                           {selectedWf.nameAr}
                         </h3>
                       </div>
-                      {(() => {
-                        const forwardStages = selectedWf.stages.filter((st) =>
-                          isForwardWorkflowStage(st)
-                        );
-                        return (
-                          <>
-                            <span className="px-3 py-1 rounded-full bg-white border border-emerald-200 text-[#1B8354] font-bold">
-                              {forwardStages.length} مراحل
-                            </span>
-                          </>
-                        );
-                      })()}
+                      <span className="px-3 py-1 rounded-full bg-white border border-emerald-200 text-[#1B8354] font-bold">
+                        {selectedWf.stages.length} مراحل
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                      {(() => {
-                        const forwardStages = selectedWf.stages.filter((st) =>
-                          isForwardWorkflowStage(st)
-                        );
-                        return forwardStages.map((st, i) => (
+                      {selectedWf.stages.map((st, i) => {
+                        const isBranch = !isForwardWorkflowStage(st);
+                        return (
                           <React.Fragment key={st.id}>
                             <div
                               className={`shrink-0 px-3.5 py-2 rounded-lg border bg-white flex items-center gap-2 ${
-                                st.isEnd ? "border-slate-400" : "border-emerald-200"
+                                isBranch
+                                  ? "border-dashed border-amber-400 bg-amber-50"
+                                  : st.isEnd
+                                    ? "border-slate-400"
+                                    : "border-emerald-200"
                               }`}
                             >
                               <span
                                 className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold ${
-                                  st.isEnd
-                                    ? "bg-slate-800 text-white"
-                                    : "bg-[#1B8354] text-white"
+                                  isBranch
+                                    ? "bg-amber-500 text-white"
+                                    : st.isEnd
+                                      ? "bg-slate-800 text-white"
+                                      : "bg-[#1B8354] text-white"
                                 }`}
                               >
                                 {i + 1}
@@ -2817,34 +3126,45 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                               <span className="font-bold text-slate-800 whitespace-nowrap">
                                 {st.nameAr}
                               </span>
+                              {isBranch && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold whitespace-nowrap">
+                                  فرع
+                                </span>
+                              )}
                             </div>
-                            {i < forwardStages.length - 1 && (
+                            {i < selectedWf.stages.length - 1 && (
                               <ArrowLeft className="w-4 h-4 text-emerald-500 shrink-0" />
                             )}
                           </React.Fragment>
-                        ));
-                      })()}
+                        );
+                      })}
                     </div>
                   </div>
 
                   {/* Detailed Read-Only Stage Cards */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {selectedWf.stages
-                      .filter((st) => isForwardWorkflowStage(st))
-                      .map((st, i) => (
+                    {selectedWf.stages.map((st, i) => {
+                      const isBranch = !isForwardWorkflowStage(st);
+                      return (
                       <div
                         key={st.id}
-                        className="bg-white rounded-xl border border-slate-200 p-5 space-y-3"
+                        className={`rounded-xl border p-5 space-y-3 ${
+                          isBranch
+                            ? "bg-amber-50/60 border-dashed border-amber-400"
+                            : "bg-white border-slate-200"
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2.5">
                             <span
                               className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-white shrink-0 ${
-                                st.isEnd
-                                  ? "bg-slate-800"
-                                  : st.actorType === "WSO2"
-                                    ? "bg-indigo-600"
-                                    : "bg-[#1B8354]"
+                                isBranch
+                                  ? "bg-amber-500"
+                                  : st.isEnd
+                                    ? "bg-slate-800"
+                                    : st.actorType === "WSO2"
+                                      ? "bg-indigo-600"
+                                      : "bg-[#1B8354]"
                               }`}
                             >
                               {i + 1}
@@ -2870,6 +3190,11 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                                 {st.isEnd && (
                                   <span className="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-bold">
                                     مرحلة نهاية
+                                  </span>
+                                )}
+                                {isBranch && (
+                                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
+                                    فرع عن المسار الأمامي (إعادة / رفض / إلغاء)
                                   </span>
                                 )}
                               </div>
@@ -2924,7 +3249,8 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : (
@@ -2933,7 +3259,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                 </div>
               )}
 
-              {/* Tab 3 Footer: Prev + Save & Publish */}
+              {/* Tab 3 Footer: Prev + Save draft/edits (launch is separate) */}
               <div className="pt-5 border-t border-slate-200 flex items-center justify-between gap-3">
                 <button
                   type="button"
@@ -2951,7 +3277,7 @@ export function ServiceStudioEditor({ serviceId }: { serviceId?: string }) {
                   className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#1B8354] hover:bg-[#146C43] text-white text-xs font-bold shadow-xs transition cursor-pointer"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{saving ? "جاري الحفظ..." : "حفظ ونشر الخدمة في بوابة نما"}</span>
+                  <span>{saving ? "جاري الحفظ..." : isEdit ? "حفظ التعديلات" : "حفظ كمسودة"}</span>
                 </button>
               </div>
             </div>

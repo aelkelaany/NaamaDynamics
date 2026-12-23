@@ -10,6 +10,7 @@ export async function GET() {
       prisma.workflow.findMany({
         include: {
           _count: { select: { services: true } },
+          services: { select: { id: true, name: true, formSchema: true } },
           stages: {
             orderBy: { order: "asc" },
             include: {

@@ -7,21 +7,31 @@ import { recordAuditLog } from "@/lib/audit-logger";
 import type { BeneficiaryType } from "@/lib/types";
 import { serviceSetupDataFromBody } from "@/lib/service-fields";
 import { validateProcedureLinks } from "@/lib/procedure-link";
+import { identityFromRequest } from "@/lib/demo-identity";
+import { effectiveEnvironment } from "@/lib/environments";
+import { applyServiceFilters, filtersFromSearchParams, validatePublishRange } from "@/lib/service-search";
+import { validateNationalityBindings } from "@/lib/general-rules-helper";
 
 export async function GET(request: NextRequest) {
   await ensureEnterpriseSeeded();
   const { searchParams } = new URL(request.url);
-  const status = searchParams.get("status");
-  const beneficiary = searchParams.get("beneficiary");
-  const systemId = searchParams.get("systemId");
-  const subGroupId = searchParams.get("subGroupId");
-  const q = searchParams.get("q")?.trim().toLowerCase();
+  const filters = filtersFromSearchParams(searchParams);
+  const rangeError = validatePublishRange(filters);
+  if (rangeError) return NextResponse.json({ error: rangeError }, { status: 400 });
 
+  // القوالب لا تظهر للمستفيدين: تُستبعد من الدليل العام (طلب المنشورة)
+  // ومن أي طلب بهوية غير مسؤول النظام، وتبقى في قائمة إدارة الخدمات.
+  const hideTemplates =
+    filters.status === "PUBLISHED" || identityFromRequest(request).role !== "ADMIN";
   const services = await prisma.service.findMany({
     where: {
-      ...(status ? { status } : {}),
-      ...(systemId && systemId !== "ALL" ? { systemId } : {}),
-      ...(subGroupId && subGroupId !== "ALL" ? { subGroupId } : {}),
+      ...(hideTemplates ? { isTemplate: false } : {}),
+      ...(filters.status ? { status: filters.status } : {}),
+      ...(filters.systemId ? { systemId: filters.systemId } : {}),
+      ...(filters.subGroupId ? { subGroupId: filters.subGroupId } : {}),
+      ...(filters.classification ? { classification: filters.classification } : {}),
+      ...(filters.sector ? { sectorName: filters.sector } : {}),
+      ...(filters.parentServiceId ? { parentServiceId: filters.parentServiceId } : {}),
     },
     include: {
       _count: { select: { requests: true } },
@@ -32,32 +42,30 @@ export async function GET(request: NextRequest) {
     orderBy: { createdAt: "desc" },
   });
 
-  let parsed = services.map(serializeService);
-
-  if (beneficiary && beneficiary !== "ALL") {
-    parsed = parsed.filter((s) =>
-      s.beneficiaryTypes.includes(beneficiary as BeneficiaryType)
-    );
-  }
-
-  if (q) {
-    parsed = parsed.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        s.code.toLowerCase().includes(q) ||
-        s.tags.some((t) => t.toLowerCase().includes(q))
-    );
-  }
-
+  // بقية فلاتر الوثيقة التسعة تُطبق خادميًا على النتائج المُسلسلة
+  const parsed = applyServiceFilters(services.map(serializeService), {
+    ...filters,
+    status: undefined,
+    systemId: undefined,
+    subGroupId: undefined,
+    classification: undefined,
+    sector: undefined,
+    parentServiceId: undefined,
+  });
   return NextResponse.json(parsed);
 }
 
 export async function POST(request: NextRequest) {
   try {
     await ensureEnterpriseSeeded();
+    const user = identityFromRequest(request);
+    if (user.role !== "ADMIN") {
+      return NextResponse.json({ error: "إعداد الخدمات من صلاحية مسؤول النظام." }, { status: 403 });
+    }
     const body = await request.json();
-    let code =
+    const natError = validateNationalityBindings(body.eligibilityRules);
+    if (natError) return NextResponse.json({ error: natError }, { status: 400 });
+    const code =
       body.code?.trim() ||
       `SRV-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
 
@@ -72,7 +80,10 @@ export async function POST(request: NextRequest) {
 
     const existing = await prisma.service.findUnique({ where: { code } });
     if (existing) {
-      code = `${code}-${Math.floor(100 + Math.random() * 899)}`;
+      return NextResponse.json(
+        { error: `كود الخدمة «${code}» مستخدم أصلًا لخدمة «${existing.name}». اختر كودًا آخر.` },
+        { status: 409 }
+      );
     }
 
     const created = await prisma.service.create({
@@ -106,7 +117,8 @@ export async function POST(request: NextRequest) {
         workflowId: body.workflowId || null,
         issueCertificate: body.issueCertificate !== undefined ? Boolean(body.issueCertificate) : true,
         eligibilityRules: JSON.stringify(body.eligibilityRules || { generalRules: [] }),
-        status: body.status || "PUBLISHED",
+        status: "DRAFT", // قرار 2026-12-22: الحفظ الأول مسودة دائمًا، والإطلاق من شاشة الإطلاق
+        environment: "TEST", // تبدأ في البيئة التجريبية: تصميم وتجربة
         version: 1,
       },
       include: {
@@ -124,8 +136,8 @@ export async function POST(request: NextRequest) {
       entityId: created.id,
       entityName: created.name,
       action: "CREATE",
-      actorName: body.actorName,
-      actorEmail: body.actorEmail,
+      actorName: user.name,
+      actorEmail: user.email,
       summary: `إنشاء خدمة ونموذج جديد «${created.name}» (${created.code})`,
       details: [
         `رمز الخدمة: ${created.code}`,

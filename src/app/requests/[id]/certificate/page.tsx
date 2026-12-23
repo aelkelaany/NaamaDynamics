@@ -8,6 +8,7 @@ import { Printer, ArrowRight, ShieldCheck, ExternalLink } from "lucide-react";
 import type { ParsedRequest } from "@/lib/types";
 import { BENEFICIARY_LABELS } from "@/lib/types";
 import { evaluateBusinessRules } from "@/lib/rules-engine";
+import EndorsementLetter from "@/components/EndorsementLetter";
 
 export default function CertificatePdfPage() {
   const params = useParams<{ id: string }>();
@@ -113,6 +114,46 @@ export default function CertificatePdfPage() {
     }
   }
 
+  const savedStage: Record<string, unknown> = {};
+  for (const sub of Object.values(reqData.stageFormData || {})) for (const f of sub.fields) savedStage[f.key] = f.value;
+  const isCoopLetter = Boolean(reqData.stageFormData?.COOP_STUDY) || reqData.serviceName.includes("تأييد تمويل التعاونيات");
+  if (isCoopLetter) {
+    const fd = reqData.formData || {};
+    return (
+      <div className="min-h-screen bg-slate-100 py-8 px-4 print:bg-white print:p-0">
+        <style jsx global>{`@media print { @page { size: A4; margin: 10mm; } header, footer, nav { display: none !important; } }`}</style>
+        <div className="max-w-[820px] mx-auto mb-5 flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <Link href={`/requests/${reqData.id}`} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700">
+            <ArrowRight className="w-4 h-4" /> العودة لتفاصيل الطلب
+          </Link>
+          <div className="flex items-center gap-2.5">
+            <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-white border border-emerald-300 text-[#146C43] text-xs font-bold cursor-pointer">
+              <Printer className="w-4 h-4" /> طباعة الخطاب
+            </button>
+            <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-[#1B8354] hover:bg-[#146C43] text-white text-xs font-bold cursor-pointer">
+              تحميل الخطاب PDF
+            </button>
+          </div>
+        </div>
+        <div className="max-w-[820px] mx-auto">
+          <EndorsementLetter d={{
+            template: reqData.letterTemplateSnapshot?.template || reqData.letterTemplate,
+            recommendation: String(reqData.letterTemplateSnapshot?.data?.recommendation || savedStage.recommendation || ""),
+            serviceName: reqData.serviceName,
+            letterNumber: reqData.certificateNumber,
+            letterDate: reqData.certificateIssuedAt ? new Date(reqData.certificateIssuedAt).toLocaleDateString("ar-SA") : undefined,
+            qrDataUrl, addresseeTitle: String(reqData.letterTemplateSnapshot?.data?.addresseeTitle || savedStage.addresseeTitle || ""), fundingEntity: String(reqData.letterTemplateSnapshot?.data?.fundingEntity || fd.fundingEntity || ""),
+            coopName: reqData.letterTemplateSnapshot?.data?.coopName || reqData.applicantOrgName || reqData.applicantName,
+            registrationNumber: String(reqData.letterTemplateSnapshot?.data?.registrationNumber || fd.registrationNumber || ""), crNumber: reqData.letterTemplateSnapshot?.data?.crNumber || reqData.applicantCrNumber || undefined,
+            requestNumber: reqData.requestNumber, requestDate: new Date(reqData.createdAt).toLocaleDateString("ar-SA"),
+            projectName: String(reqData.letterTemplateSnapshot?.data?.projectName || savedStage.projectName || ""), projectLocation: String(reqData.letterTemplateSnapshot?.data?.projectLocation || savedStage.projectLocation || ""),
+            licenseNumber: String(reqData.letterTemplateSnapshot?.data?.licenseNumber || savedStage.licenseNumber || fd.operationalLicenseNumber || ""), licenseDate: String(reqData.letterTemplateSnapshot?.data?.licenseDate || savedStage.licenseDate || ""),
+            approverName: "وكيل الوزارة للزراعة (مثال)",
+          }} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="min-h-screen bg-slate-100 py-8 px-4 print:bg-white print:p-0">
       <style jsx global>{`

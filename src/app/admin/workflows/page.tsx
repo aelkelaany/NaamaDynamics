@@ -32,6 +32,8 @@ import {
 } from "lucide-react";
 
 import StageFormBuilder from "@/components/StageFormBuilder";
+import { procedureFieldsForStage, hasLetterPreview } from "@/lib/procedure-form-fields";
+import { parseStageFormSettings } from "@/lib/stage-form-settings";
 import StageNotificationsBuilder from "@/components/StageNotificationsBuilder";
 import { WorkflowVisualFlowchart } from "@/components/WorkflowVisualFlowchart";
 
@@ -81,6 +83,7 @@ interface StageItem {
   isActive: boolean;
   wso2EndpointPath?: string | null;
   stageFormSchema?: string;
+  stageFormSettings?: string;
   notifications?: string;
   beneficiaryStatus?: string;
   transitions: TransitionItem[];
@@ -96,6 +99,7 @@ interface WorkflowItem {
   isDefault: boolean;
   isActive: boolean;
   _count?: { services: number };
+  services?: Array<{ id: string; name: string; formSchema: string }>;
   stages: StageItem[];
 }
 
@@ -619,6 +623,14 @@ export default function AdminWorkflowsPage() {
       return 0;
     }
   };
+
+  // حقول النموذج المرتبط بإجراء التي تصل المرحلة المختارة متراكمة، لعرضها في إعدادها وعدّها في التبويب
+  const selectedProcedureFields = selectedWf && selectedStage
+    ? procedureFieldsForStage(selectedWf.stages, selectedWf.services || [], selectedStage.code)
+    : [];
+  const selectedFormType = selectedStage
+    ? parseStageFormSettings(selectedStage.stageFormSettings, selectedStage.actorType).formType
+    : "BOTH";
 
   return (
     <div className="space-y-4 text-xs">
@@ -1264,7 +1276,7 @@ export default function AdminWorkflowsPage() {
                             key: "form",
                             label: "نموذج المرحلة",
                             icon: ClipboardList,
-                            count: parseCount(selectedStage.stageFormSchema),
+                            count: parseCount(selectedStage.stageFormSchema) + (selectedFormType === "PROCEDURE" ? selectedProcedureFields.length : 0),
                           },
                           {
                             key: "notifications",
@@ -2015,6 +2027,20 @@ export default function AdminWorkflowsPage() {
                           stageName={selectedStage.nameAr}
                           actorType={selectedStage.actorType}
                           initialSchemaJson={selectedStage.stageFormSchema}
+                          initialSettingsJson={selectedStage.stageFormSettings}
+                          transitions={selectedStage.transitions.map((t) => ({ actionCode: t.actionCode, actionNameAr: t.actionNameAr }))}
+                          linkedSections={(selectedWf.services || []).flatMap((svc) => {
+                            try {
+                              const steps = JSON.parse(svc.formSchema || "[]");
+                              return (Array.isArray(steps) ? steps : []).flatMap((step: any) =>
+                                (step.sections || [])
+                                  .filter((sec: any) => sec.procedureLink?.mode === "PROCEDURE" && sec.procedureLink?.stageCode === selectedStage.code)
+                                  .map((sec: any) => ({ serviceName: svc.name, sectionTitle: sec.title || sec.id, audience: sec.audience, fillTiming: sec.fillTiming }))
+                              );
+                            } catch { return []; }
+                          })}
+                          procedureFields={selectedProcedureFields}
+                          letterPreview={hasLetterPreview(selectedProcedureFields)}
                           groups={groups}
                           onSaved={() => loadAll(selectedWf.id, selectedStage.id)}
                         />

@@ -1,3 +1,6 @@
+import { normalizeLetterTemplate } from "./letter-template";
+import { normalizeExplicitOutputs } from "./service-outputs";
+import { normalizeScheduling } from "./scheduling";
 import type {
   ServiceAttachmentItem,
   ServiceFaqItem,
@@ -22,6 +25,7 @@ export const SERVICE_STRING_FIELDS = [
   "userGuideUrlAr",
   "userGuideUrlEn",
   "serviceLanguage",
+  "slaAgreementUrl",
   "beneficiarySubTypes",
 ] as const;
 
@@ -158,6 +162,8 @@ export interface ServiceSetupData {
   attachments: string;
   serviceSteps: string;
   faqs: string;
+  letterTemplate: string;
+  outputs: string;
   videoUrls: string;
   tagsEn: string;
 }
@@ -223,6 +229,22 @@ export function serviceSetupDataFromBody(
       ? normalizeTerms(termsInput)
       : normalizeTerms(parseJsonArray(existing?.terms as string));
   data.terms = JSON.stringify(terms);
+  data.letterTemplate = JSON.stringify(
+    normalizeLetterTemplate(body.letterTemplate !== undefined ? body.letterTemplate : existing?.letterTemplate)
+  );
+  // المخرجات المتعددة: تُحفظ كما ضُبطت صراحة (فارغ = مخرج افتراضي من القالب وقت الإصدار)
+  data.outputs =
+    body.outputs !== undefined
+      ? JSON.stringify(normalizeExplicitOutputs(body.outputs))
+      : typeof existing?.outputs === "string"
+        ? existing.outputs
+        : "[]";
+  // جدولة مواعيد وقالب (2026-12-23)
+  data.scheduling = JSON.stringify(
+    normalizeScheduling(body.scheduling !== undefined ? body.scheduling : existing?.scheduling)
+  );
+  data.isTemplate =
+    body.isTemplate !== undefined ? Boolean(body.isTemplate) : bool(existing?.isTemplate, false);
 
   return data as ServiceSetupData;
 }

@@ -2,6 +2,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { uploadAttachment, deleteAttachment } from "@/lib/attachment-client";
+import { attachmentDisplayName, attachmentIdOf } from "@/lib/attachments";
 import { useRouter } from "next/navigation";
 import {
   Check,
@@ -40,7 +42,7 @@ import type {
 import { BENEFICIARY_LABELS } from "@/lib/types";
 import { TEXT_VALIDATION_PRESETS, validateTextFieldValue } from "@/lib/validation-presets";
 import { evaluateBusinessRules } from "@/lib/rules-engine";
-import { isInternalSection, procedureLinkLabel, sectionAudienceLabel } from "@/lib/procedure-link";
+import { beneficiaryProgress, isFieldInternal, procedureLinkLabel, sectionAudienceLabel, sectionFillTiming } from "@/lib/procedure-link";
 import { executeClientApiRules } from "@/lib/api-rule-executor";
 import {
   PAYMENT_METHODS,
@@ -50,6 +52,7 @@ import {
 } from "@/lib/payment-methods";
 import { useNafath } from "@/components/NafathContext";
 import { MapValueDisplay } from "@/components/MapValueDisplay";
+import { TermsDisplay } from "@/components/TermsDisplay";
 import dynamic from "next/dynamic";
 
 const MapPickerField = dynamic(() => import("@/components/MapPickerField"), {
@@ -130,6 +133,8 @@ export function DynamicServiceApplyWizard({
   const [prePaying, setPrePaying] = useState(false);
   const [beneficiaryStageValues, setBeneficiaryStageValues] = useState<Record<string, unknown>>({});
   const [cancelling, setCancelling] = useState(false);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelReasonFree, setCancelReasonFree] = useState("");
   const [selectedPaymentMethod, setSelectedPaymentMethod] =
     useState<PaymentMethodCode>("MADA");
   const onLoadRanRef = useRef(false);
@@ -277,8 +282,10 @@ export function DynamicServiceApplyWizard({
         id: fs.id || `form-${i}`,
         title: fs.title,
         kind: "FORM" as const,
-        // أقسام الإجراء الداخلي لا تظهر لمقدم الطلب ولا يعبّئها
-        formStep: { ...fs, sections: fs.sections.filter((sec) => !isInternalSection(sec)) },
+        // الداخلي لا يظهر لمقدم الطلب (مع تجاوز الحقل)، وقسم «عند مرحلته» لا يُعبَّأ عند التقديم
+        formStep: { ...fs, sections: fs.sections
+          .map((sec) => ({ ...sec, fields: sec.fields.filter((f) => !isFieldInternal(sec, f) && sectionFillTiming(sec, f) === "ON_SUBMIT") }))
+          .filter((sec) => sec.fields.length > 0) },
       }))
       .filter((fs) => fs.formStep.sections.length > 0);
 
@@ -427,7 +434,7 @@ export function DynamicServiceApplyWizard({
       }
 
       for (const sec of activeStep.formStep.sections) {
-        if (sec.isActive === false || isInternalSection(sec) || rulesResult.hiddenSections.has(sec.id)) continue;
+        if (sec.isActive === false || rulesResult.hiddenSections.has(sec.id)) continue;
 
         if (sec.isRepeatable) {
           const hasRequired = sec.fields.some((f) => {
@@ -542,6 +549,7 @@ export function DynamicServiceApplyWizard({
           applicant: session,
           formData,
           isDraft: true,
+          isTrial: service.status === "DRAFT",
           draftId: activeDraftId || undefined,
         }),
       });
@@ -579,13 +587,12 @@ export function DynamicServiceApplyWizard({
     for (const step of service.formSchema) {
       const stepHidden = rulesResult.hiddenSteps.has(step.id);
       for (const sec of step.sections) {
-        const secHidden =
-          stepHidden || rulesResult.hiddenSections.has(sec.id) || isInternalSection(sec);
+        const secHidden = stepHidden || rulesResult.hiddenSections.has(sec.id);
         if (secHidden) {
           delete cleanFormData[sec.id];
         }
         for (const f of sec.fields) {
-          if (secHidden || rulesResult.hiddenFields.has(f.key)) {
+          if (secHidden || isFieldInternal(sec, f) || rulesResult.hiddenFields.has(f.key)) {
             delete cleanFormData[f.key];
           }
         }
@@ -638,6 +645,8 @@ export function DynamicServiceApplyWizard({
           applicant: session,
           formData: cleanFormData,
           draftId: activeDraftId || undefined,
+          isTrial: service.status === "DRAFT",
+          termsAccepted,
           prePaymentConfirmed: shouldPrePay || prePaymentConfirmed,
           paymentMethod: selectedPaymentMethod,
         }),
@@ -869,6 +878,11 @@ export function DynamicServiceApplyWizard({
                 <h1 className="text-2xl sm:text-3xl font-extrabold leading-snug max-w-2xl">
                   {service.name}
                 </h1>
+                {service.status === "DRAFT" && (
+                  <div className="px-4 py-2.5 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-sm font-extrabold">
+                    مسودة — غير مطلقة: هذه تجربة داخلية، والطلب الناتج تجريبي لا طلب حقيقي.
+                  </div>
+                )}
                 {isResubmitMode && resubmitRequest ? (
                   <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300 pt-1">
                     <span>
@@ -1020,10 +1034,10 @@ export function DynamicServiceApplyWizard({
                   ) : fld.type === "file" ? (
                     <div className="space-y-1">
                       <input type="file" accept=".pdf,application/pdf"
-                        onChange={(e) => { const f = e.target.files?.[0]; if (f) setBeneficiaryStageValues((prev) => ({ ...prev, [fld.key]: f.name })); }}
+                        onChange={async (e) => { const f = e.target.files?.[0]; if (!f) return; try { const up = await uploadAttachment(f, fld.key, "pdf"); setBeneficiaryStageValues((prev) => ({ ...prev, [fld.key]: up })); } catch (err) { alert(err instanceof Error ? err.message : "تعذر رفع الملف"); } }}
                         className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs file:ml-3 file:py-1 file:px-3 file:rounded file:border-0 file:bg-[#F0F7F4] file:text-[#146C43] file:font-bold" />
                       {Boolean(beneficiaryStageValues[fld.key]) && (
-                        <div className="text-[11px] text-[#146C43] font-semibold">الملف المرفق: {String(beneficiaryStageValues[fld.key])}</div>
+                        <div className="text-[11px] text-[#146C43] font-semibold">الملف المرفق: {attachmentDisplayName(beneficiaryStageValues[fld.key])}</div>
                       )}
                     </div>
                   ) : (
@@ -1042,7 +1056,24 @@ export function DynamicServiceApplyWizard({
         {/* إلغاء الطلب بيد المستفيد وهو عنده (مسودة / معاد للتعديل) */}
         {seedRequest && (
           <div className="mb-8 flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
-            <p className="text-xs text-slate-600">الطلب الآن عندك؛ يمكنك إلغاؤه قبل إعادة إرساله.</p>
+            <div className="space-y-2">
+              <p className="text-xs text-slate-600">الطلب الآن عندك؛ يمكنك إلغاؤه قبل إعادة إرساله. سبب الإلغاء اختياري{seedRequest.paymentStatus === "PAID" ? " — لكنه إلزامي هنا لأن الطلب مدفوع وسيُسترجع المبلغ" : ""}:</p>
+              <div className="flex flex-wrap gap-2">
+                <select value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold">
+                  <option value="">بدون سبب</option>
+                  {["لم أعد بحاجة للخدمة", "أخطأت في البيانات", "سأقدم طلبًا جديدًا", "تأخرت المعالجة", "سبب آخر"].map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+                {cancelReason === "سبب آخر" && (
+                  <input value={cancelReasonFree} onChange={(e) => setCancelReasonFree(e.target.value)} placeholder="اكتب سبب الإلغاء" className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs" />
+                )}
+              </div>
+              {/* شريط تقدم المستفيد: تقديم الطلب حالية في المسودة */}
+              <ol className="flex items-center gap-2 pt-1">
+                {beneficiaryProgress(seedRequest.status, seedRequest.beneficiaryStatus).map((st) => (
+                  <li key={st.label} className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${st.state === "done" ? "bg-[#E6F4EC] border-[#1B8354]/40 text-[#0B4F32]" : st.state === "current" ? "bg-[#1B8354] border-[#1B8354] text-white" : "bg-white border-slate-200 text-slate-400"}`}>{st.label}</li>
+                ))}
+              </ol>
+            </div>
             <button type="button" disabled={cancelling}
               onClick={async () => {
                 if (!window.confirm("هل أنت متأكد من إلغاء الطلب؟ لا يمكن التراجع بعد الإلغاء.")) return;
@@ -1055,6 +1086,7 @@ export function DynamicServiceApplyWizard({
                       action: "CANCEL_BY_BENEFICIARY",
                       applicantNationalId: seedRequest.applicantNationalId,
                       actorName: seedRequest.applicantName,
+                      comment: (cancelReason === "سبب آخر" ? cancelReasonFree : cancelReason).trim() || undefined,
                     }),
                   });
                   if (!res.ok) {
@@ -1082,7 +1114,7 @@ export function DynamicServiceApplyWizard({
         {activeStep?.kind === "TERMS" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             <div className="lg:col-span-4 space-y-2">
-              <h2 className="text-lg font-bold text-[#1B8354]">اتفاقية الاستخدام</h2>
+              <h2 className="text-lg font-bold text-[#1B8354]">الشروط والأحكام</h2>
               <p className="text-xs text-slate-600 leading-relaxed">
                 توضح الاتفاقية الشروط والأحكام والمتطلبات الأساسية التي تخص الخدمة، والتقديم على
                 الخدمة والحصول عليها يتطلب الالتزام بهذه الاتفاقية.
@@ -1164,8 +1196,8 @@ export function DynamicServiceApplyWizard({
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
                               item.passed
-                                ? "bg-emerald-50 text-[#1B8354]"
-                                : "bg-rose-50 text-rose-700"
+                                  ? "bg-emerald-50 text-[#1B8354]"
+                                  : "bg-rose-50 text-rose-700"
                             }`}
                           >
                             {item.passed ? "مستوفى" : "غير مستوفى"}
@@ -1178,16 +1210,12 @@ export function DynamicServiceApplyWizard({
               )}
 
               <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-                <div className="p-6 space-y-4">
-                  <h3 className="font-bold text-slate-900 text-sm">الشروط العامة</h3>
-                  <ul className="space-y-3 text-sm text-slate-700">
-                    {service.terms.map((t, i) => (
-                      <li key={i} className="flex items-start gap-2.5">
-                        <CheckCircle2 className="w-4 h-4 text-[#1B8354] mt-1 shrink-0" />
-                        <span className="leading-relaxed">{t}</span>
-                      </li>
-                    ))}
-                  </ul>
+                <div className="p-6">
+                  <TermsDisplay
+                    terms={service.termsDetails ?? service.terms.map((t, i) => ({ descriptionAr: t, descriptionEn: "", sortOrder: i + 1, link: "", isActive: true }))}
+                    termsFile={service.termsFile}
+                    serviceId={service.id}
+                  />
                 </div>
                 <label className="flex items-center gap-3 px-6 py-4 bg-[#F7FAF8] border-t border-slate-200 cursor-pointer">
                   <input
@@ -1200,7 +1228,7 @@ export function DynamicServiceApplyWizard({
                     className="w-4 h-4 accent-[#1B8354] rounded"
                   />
                   <span className="text-sm font-semibold text-slate-800">
-                    يرجى الموافقة على الشروط المذكورة أعلاه <span className="text-rose-500">*</span>
+                    أوافق على الشروط والأحكام المذكورة أعلاه <span className="text-rose-500">*</span>
                   </span>
                 </label>
               </div>
@@ -1413,7 +1441,7 @@ export function DynamicServiceApplyWizard({
               .filter(
                 (fStep) =>
                   !rulesResult.hiddenSteps.has(fStep.id) &&
-                  fStep.sections.some((sec) => !isInternalSection(sec))
+                  fStep.sections.some((sec) => sec.fields.some((f) => !isFieldInternal(sec, f)))
               )
               .map((fStep) => (
               <div
@@ -1425,10 +1453,10 @@ export function DynamicServiceApplyWizard({
                 </div>
                 <div className="lg:col-span-8 space-y-4">
                   {fStep.sections
-                    .filter((sec) => !isInternalSection(sec) && !rulesResult.hiddenSections.has(sec.id))
+                    .filter((sec) => sec.fields.some((f) => !isFieldInternal(sec, f)) && !rulesResult.hiddenSections.has(sec.id))
                     .map((sec) => {
                     const visibleFields = sec.fields.filter(
-                      (f) => !f.hidden && !rulesResult.hiddenFields.has(f.key)
+                      (f) => !f.hidden && !isFieldInternal(sec, f) && !rulesResult.hiddenFields.has(f.key)
                     );
                     if (sec.isRepeatable) {
                       const rows = Array.isArray(formData[sec.id])
@@ -1996,7 +2024,8 @@ function DynamicFieldInput({
   }
 
   if (field.type === "file") {
-    const fileName = typeof value === "string" ? value : "";
+    const fileName = attachmentDisplayName(value);
+    const attId = attachmentIdOf(value);
     return (
       <div className={`${colClass} p-4 rounded-lg border border-slate-200 bg-white space-y-2.5`}>
         <label className="block text-xs font-bold text-slate-800">
@@ -2014,29 +2043,41 @@ function DynamicFieldInput({
               </div>
               <button
                 type="button"
-                onClick={() => onChange("")}
+                onClick={() => { if (attId) void deleteAttachment(attId); onChange(""); }}
                 className="text-slate-400 hover:text-rose-600"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#1B8354] text-white text-[11px] font-semibold">
-                <Eye className="w-3 h-3" />
-                تم الإرفاق
-              </span>
+              {attId ? (
+                <a href={`/api/attachments/${attId}`} className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#1B8354] text-white text-[11px] font-semibold">
+                  <Eye className="w-3 h-3" />
+                  تنزيل المرفق
+                </a>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-3 py-1 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                  اسم ملف فقط — قبل الرفع الفعلي، يرجى إعادة الرفع
+                </span>
+              )}
             </div>
           </div>
         ) : (
           <label className="flex items-center justify-center gap-2 px-4 py-4 rounded-md border border-dashed border-slate-300 hover:border-[#1B8354] bg-slate-50/70 cursor-pointer text-xs text-slate-600 transition">
             <Upload className="w-4 h-4 text-[#1B8354]" />
-            <span>اضغط لاختيار ملف (PDF / صورة)</span>
+            <span>اضغط لاختيار ملف (PDF / صورة، بحد أقصى 5 ميجابايت)</span>
             <input
               type="file"
+              accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
               className="hidden"
-              onChange={(e) => {
+              onChange={async (e) => {
                 const f = e.target.files?.[0];
-                if (f) onChange(f.name);
+                if (!f) return;
+                try {
+                  onChange(await uploadAttachment(f, field.key));
+                } catch (err) {
+                  alert(err instanceof Error ? err.message : "تعذر رفع الملف");
+                }
               }}
             />
           </label>

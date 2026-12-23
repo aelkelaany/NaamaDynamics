@@ -178,6 +178,11 @@ export default function MyRequestsPage() {
                           >
                             {r.serviceName}
                           </Link>
+                          {r.environment && r.environment !== "PRODUCTION" && (
+                            <span className="mr-2 px-2 py-0.5 rounded-full text-[10px] font-bold border bg-amber-50 text-amber-800 border-amber-300">
+                              {r.environment === "QUALITY" ? "بيئة الجودة" : "البيئة التجريبية"}
+                            </span>
+                          )}
                         </td>
                         <td className="py-4 px-4">
                           <div className="flex flex-wrap items-center gap-1.5">

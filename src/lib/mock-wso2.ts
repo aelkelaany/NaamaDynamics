@@ -301,8 +301,20 @@ export async function dispatchMockWso2(
 
   if (normalized.includes("nafath-profile")) {
     const nid = String(payload.nationalId || "1016391953");
-    const isResident = nid.startsWith("2");
-    const age = nid.endsWith("17") ? 17 : nid.endsWith("19") ? 19 : 29;
+    // حالات تجريبية موثقة في SYSTEM.md: 1 سعودي، 2 مقيم سارية، 29 مقيم منتهية،
+    // 3 خليجي، 4 زائر، 5 من القبائل النازحة (فئة تعيدها بيانات الهوية).
+    const profile = nid.startsWith("29")
+      ? { nationalityCode: "RESIDENT", nationalityAr: "مقيم (إقامة منتهية)", iqamaValid: false }
+      : nid.startsWith("2")
+        ? { nationalityCode: "RESIDENT", nationalityAr: "مقيم", iqamaValid: true }
+        : nid.startsWith("3")
+          ? { nationalityCode: "GCC", nationalityAr: "مواطن خليجي", iqamaValid: true }
+          : nid.startsWith("4")
+            ? { nationalityCode: "VISITOR", nationalityAr: "زائر", iqamaValid: true }
+            : nid.startsWith("5")
+              ? { nationalityCode: "DISPLACED_TRIBES", nationalityAr: "من القبائل النازحة", iqamaValid: true }
+              : { nationalityCode: "SA", nationalityAr: "سعودي", iqamaValid: true };
+    const age = nid.endsWith("17") ? 17 : nid.endsWith("19") ? 19 : nid.endsWith("21") ? 21 : 29;
     return {
       ok: true,
       statusCode: 200,
@@ -314,8 +326,9 @@ export async function dispatchMockWso2(
         data: {
           nationalId: nid,
           age,
-          nationalityCode: isResident ? "RESIDENT" : "SA",
-          nationalityAr: isResident ? "مقيم" : "سعودي",
+          nationalityCode: profile.nationalityCode,
+          nationalityAr: profile.nationalityAr,
+          iqamaValid: profile.iqamaValid,
         },
       },
     };

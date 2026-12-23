@@ -1,12 +1,16 @@
+import { collectAttachmentIds, missingApplicantFields, missingFieldsError, requiredAttachmentIds } from "@/lib/server-validation";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { serializeRequest } from "@/lib/serializers";
 import { advanceWorkflow } from "@/lib/workflow-engine";
 import { unpackFormSchema } from "@/lib/rules-engine";
 import { executeServerApiRules } from "@/lib/server-api-rules";
-import { dispatchStageNotifications } from "@/lib/notification-engine";
+import { dispatchStageNotifications, notifyRequestEvent, stageGroupCodes } from "@/lib/notification-engine";
+import { identityFromRequest, isBeneficiaryOwner } from "@/lib/demo-identity";
+import { effectiveEnvironment } from "@/lib/environments";
 import { calculateServiceFeeServer } from "@/lib/fee-calculator";
 import { beneficiaryEntryStage, submitTargetStage } from "@/lib/workflow-utils";
+import { checkOutputExpiry } from "@/lib/service-outputs-server";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -15,6 +19,8 @@ export async function GET(request: NextRequest) {
   const includeDrafts = searchParams.get("includeDrafts") === "1";
   const applicantType = searchParams.get("applicantType");
   const q = searchParams.get("q")?.trim().toLowerCase();
+  const user = identityFromRequest(request);
+  const environment = searchParams.get("environment");
 
   const requests = await prisma.serviceRequest.findMany({
     where: {
@@ -29,7 +35,22 @@ export async function GET(request: NextRequest) {
     orderBy: { createdAt: "desc" },
   });
 
+  // تنبيه انتهاء المخرجات عند قراءة طلبات المستفيد (مرة واحدة لكل مخرج)
+  if (user.role === "BENEFICIARY") {
+    await checkOutputExpiry(requests.filter((r) => isBeneficiaryOwner(user, r))).catch(
+      (err) => console.error("Output expiry check error:", err)
+    );
+  }
   let parsed = requests.map((r) => serializeRequest(r));
+  // الصلاحيات فعليًا: المستفيد طلباته فقط، وقوائم الموظف/المسؤول إنتاجية افتراضيًا
+  if (user.role === "BENEFICIARY") {
+    parsed = parsed.filter((r) => isBeneficiaryOwner(user, r));
+  }
+  if (environment && environment !== "ALL") {
+    parsed = parsed.filter((r) => (r.environment || "PRODUCTION") === environment);
+  } else if (user.role !== "BENEFICIARY") {
+    parsed = parsed.filter((r) => (r.environment || "PRODUCTION") === "PRODUCTION");
+  }
 
   if (q) {
     parsed = parsed.filter(
@@ -47,7 +68,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const { serviceId, applicant, formData, isDraft, draftId, prePaymentConfirmed, paymentMethod } = body;
+    const user = identityFromRequest(request);
+    const { serviceId, applicant, formData, isDraft, draftId, prePaymentConfirmed, paymentMethod, termsAccepted } = body;
 
     const service = await prisma.service.findUnique({
       where: { id: serviceId },
@@ -65,6 +87,14 @@ export async function POST(request: NextRequest) {
     if (!service) {
       return NextResponse.json({ error: "الخدمة غير موجودة" }, { status: 404 });
     }
+    // بيئة الخدمة تحدد بيئة الطلب: التجريبية والجودة طلبات موسومة لا تختلط بالإنتاج،
+    // وفي التجريبية كل شيء يعمل (هوية وإشعارات ودفع محاكى) قبل النقل للجودة ثم الإطلاق.
+    const environment = effectiveEnvironment(service);
+    const isTrial = environment !== "PRODUCTION";
+    if (user.role === "BENEFICIARY" && applicant?.nationalId && String(applicant.nationalId) !== user.nationalId) {
+      return NextResponse.json({ error: "لا يمكن التقديم بهوية مستفيد آخر." }, { status: 403 });
+    }
+    const applicantUserId = user.role === "BENEFICIARY" ? user.id : "";
 
     let eligibilityRules: {
       generalRules?: Array<{
@@ -113,7 +143,11 @@ export async function POST(request: NextRequest) {
                 : {}),
             },
           });
-          return NextResponse.json(serializeRequest(updatedDraft));
+          await prisma.requestAttachment.updateMany({
+        where: { id: { in: collectAttachmentIds(formData || {}) }, deletedAt: null },
+        data: { requestId: existingDraft.id },
+      }).catch(() => {});
+      return NextResponse.json(serializeRequest(updatedDraft));
         }
       }
 
@@ -124,6 +158,7 @@ export async function POST(request: NextRequest) {
         const existingDraft = await prisma.serviceRequest.findFirst({
           where: {
             serviceId: service.id,
+            isTrial,
             status: "DRAFT",
             ...applicantMatchWhere,
           },
@@ -144,6 +179,9 @@ export async function POST(request: NextRequest) {
         data: {
           requestNumber: draftNumber,
           serviceId: service.id,
+            isTrial,
+          environment,
+          applicantUserId,
           serviceName: service.name,
           serviceVersion: service.version,
           systemId: service.systemId || null,
@@ -179,6 +217,10 @@ export async function POST(request: NextRequest) {
           },
         });
       }
+      await prisma.requestAttachment.updateMany({
+        where: { id: { in: collectAttachmentIds(formData || {}) }, deletedAt: null },
+        data: { requestId: createdDraft.id },
+      }).catch(() => {});
       return NextResponse.json(serializeRequest(createdDraft), { status: 201 });
     }
 
@@ -189,6 +231,7 @@ export async function POST(request: NextRequest) {
       const activeReq = await prisma.serviceRequest.findFirst({
         where: {
           serviceId: service.id,
+            isTrial,
           status: {
             in: ["IN_PROGRESS", "RETURNED_FOR_EDIT", "ON_HOLD", "INTEGRATION_FAILED"],
           },
@@ -203,6 +246,22 @@ export async function POST(request: NextRequest) {
           },
           { status: 400 }
         );
+      }
+    }
+
+        // بوابة التقديم: تحقق خادمي من الحقول الإلزامية والمرفقات والموافقة على الاتفاقية
+    {
+      const { steps: gateSteps, businessRules: gateRules } = unpackFormSchema(service.formSchema);
+      const missing = missingApplicantFields(gateSteps, gateRules, formData || {}, applicant?.accountType);
+      if (termsAccepted !== true) missing.push("الموافقة على اتفاقية الاستخدام");
+      // المرفقات الإلزامية يجب أن تكون ملفات مرفوعة فعليًا وموجودة
+      for (const reqAtt of requiredAttachmentIds(gateSteps, gateRules, formData || {}, applicant?.accountType)) {
+        if (!reqAtt.attachmentId) continue; // غيابه محسوب أصلًا في missing
+        const found = await prisma.requestAttachment.findUnique({ where: { id: reqAtt.attachmentId } });
+        if (!found || found.deletedAt) missing.push(reqAtt.label);
+      }
+      if (missing.length > 0) {
+        return NextResponse.json({ error: missingFieldsError([...new Set(missing)]), missingFields: [...new Set(missing)] }, { status: 400 });
       }
     }
 
@@ -268,6 +327,8 @@ export async function POST(request: NextRequest) {
           paymentInvoiceNo: generatedInvoiceNo,
           paymentStatus: generatedPaymentRef ? "PAID" : "UNPAID",
           paymentRef: generatedPaymentRef,
+          paymentReceiptNo: generatedPaymentRef ? `RCPT-${generatedPaymentRef}` : null,
+          paymentMethod: paymentMethod || "SADAD",
           paidAt: paidAtDate,
         }
       : {};
@@ -293,7 +354,10 @@ export async function POST(request: NextRequest) {
           data: {
             requestNumber,
             serviceId: service.id,
-            serviceName: service.name,
+            isTrial,
+            environment,
+          applicantUserId,
+          serviceName: service.name,
             serviceVersion: service.version,
             systemId: service.systemId || null,
             applicantName: applicant.fullName,
@@ -423,6 +487,20 @@ export async function POST(request: NextRequest) {
         });
       }
     }
+
+    await prisma.requestAttachment.updateMany({
+      where: { id: { in: collectAttachmentIds(formData || {}) }, deletedAt: null },
+      data: { requestId: created.id },
+    }).catch(() => {});
+
+    await notifyRequestEvent({
+      request: { ...created, applicantNationalId: created.applicantNationalId },
+      title: `تم تقديم طلبك رقم ${created.requestNumber}`,
+      message: `استلمنا طلبك على خدمة «${created.serviceName}»${environment !== "PRODUCTION" ? " (بيئة تجريبية/جودة — محاكاة)" : ""} وهو الآن ${startStage ? `في مرحلة «${startStage.nameAr}»` : "قيد المعالجة"}.`,
+      stageCode: startStage?.code || null,
+      stageName: startStage?.nameAr || null,
+      toGroupCodes: startStage ? await stageGroupCodes(startStage.id) : [],
+    }).catch((err) => console.error("Submit inbox notification error:", err));
 
     // If using State-Machine Workflow, dispatch startStage notifications and return
     if (startStage) {

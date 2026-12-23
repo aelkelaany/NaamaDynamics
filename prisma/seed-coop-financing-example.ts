@@ -4,6 +4,7 @@
  * التشغيل من مجلد المشروع: npx.cmd tsx prisma/seed-coop-financing-example.ts
  */
 import { PrismaClient } from "@prisma/client";
+import { DEFAULT_LETTER_TEMPLATE } from "../src/lib/letter-template";
 
 const prisma = new PrismaClient();
 const J = (v: unknown) => JSON.stringify(v);
@@ -93,8 +94,8 @@ const formSchema = [
         audience: "APPLICANT",
         procedureLink: { mode: "PROCEDURE", stageCode: "COOP_STUDY", stageNameAr: "بانتظار دراسة الطلب" },
         fields: [
-          { id: "f-cert", key: "coopRegistrationCertificate", label: "شهادة تسجيل التعاونية", type: "file", required: true, validationMessage: "يرجى إرفاق شهادة تسجيل التعاونية." },
-          { id: "f-study", key: "marketGapStudy", label: "دراسة الفجوة السوقية والاحتياج المناطقي للمشروع", type: "file", required: true, validationMessage: "يرجى إرفاق دراسة الفجوة السوقية والاحتياج المناطقي للمشروع." },
+          { id: "f-cert", key: "coopRegistrationCertificate", label: "شهادة تسجيل التعاونية", type: "file", required: true, attachmentAccess: "BOTH", validationMessage: "يرجى إرفاق شهادة تسجيل التعاونية." },
+          { id: "f-study", key: "marketGapStudy", label: "دراسة الفجوة السوقية والاحتياج المناطقي للمشروع", type: "file", required: true, attachmentAccess: "BOTH", validationMessage: "يرجى إرفاق دراسة الفجوة السوقية والاحتياج المناطقي للمشروع." },
         ],
       },
     ],
@@ -102,11 +103,11 @@ const formSchema = [
 ];
 
 const stageFormStudy = [
-  { id: "sf-project", key: "projectName", label: "اسم المشروع", type: "text", required: true, visibleToBeneficiary: true },
-  { id: "sf-location", key: "projectLocation", label: "موقع المشروع", type: "text", required: true, visibleToBeneficiary: true },
-  { id: "sf-lic-no", key: "licenseNumber", label: "رقم الترخيص التشغيلي", type: "text", required: true, visibleToBeneficiary: true },
-  { id: "sf-lic-date", key: "licenseDate", label: "تاريخ الترخيص التشغيلي", type: "date", required: true, visibleToBeneficiary: true },
-  { id: "sf-addressee", key: "addresseeTitle", label: "المسمى الوظيفي للمخاطب", type: "text", required: true, visibleToBeneficiary: true },
+  { id: "sf-project", key: "projectName", label: "اسم المشروع", type: "text", required: true, visibleToBeneficiary: false },
+  { id: "sf-location", key: "projectLocation", label: "موقع المشروع", type: "text", required: true, visibleToBeneficiary: false, readOnly: true, prefillFrom: "licenseVerificationResult" },
+  { id: "sf-lic-no", key: "licenseNumber", label: "رقم الترخيص التشغيلي", type: "text", required: true, visibleToBeneficiary: false, readOnly: true, prefillFrom: "operationalLicenseNumber" },
+  { id: "sf-lic-date", key: "licenseDate", label: "تاريخ الترخيص التشغيلي", type: "text", required: true, visibleToBeneficiary: false, readOnly: true, prefillFrom: "licenseVerificationResult" },
+  { id: "sf-addressee", key: "addresseeTitle", label: "المسمى الوظيفي للمخاطب", type: "text", required: true, visibleToBeneficiary: false },
   { id: "sf-recommendation", key: "recommendation", label: "التوصية", type: "textarea", required: true, visibleToBeneficiary: false },
 ];
 
@@ -198,10 +199,10 @@ async function main() {
   const stagesDef = [
     // بداية المسار عند المستفيد: إدخال الطلب (تقديم / حفظ مسودة / إلغاء)
     { code: "COOP_ENTRY", order: 1, nameAr: "إدخال الطلب", actorType: "APPLICANT", isStart: true, isEnd: false, beneficiaryStatus: "DRAFT", allowApplicantCancel: true, stageFormSchema: "[]", notifications: "[]", group: null },
-    { code: "COOP_STUDY", order: 2, nameAr: "بانتظار دراسة الطلب", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: J(stageFormStudy), notifications: notifyEmployee("study"), group: "COOP_STUDY_OFFICERS" },
-    { code: "COOP_RECOMMENDATION", order: 3, nameAr: "بانتظار رفع التوصية", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: "[]", notifications: notifyEmployee("recommendation"), group: "COOP_GM" },
-    { code: "COOP_FINAL_APPROVAL", order: 4, nameAr: "بانتظار الاعتماد النهائي", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: "[]", notifications: notifyEmployee("approval"), group: "AGRICULTURE_DEPUTY" },
-    { code: "ReturnedForUpdate", order: 5, nameAr: "معاد للتعديل لدى المستفيد", actorType: "APPLICANT", isStart: false, isEnd: false, beneficiaryStatus: "RETURNED_TO_BENEFICIARY", allowApplicantCancel: true, stageFormSchema: J(stageFormBeneficiary), notifications: notifyBeneficiary("n-returned", "طلبك أُعيد لاستكمال النواقص", "طلبك رقم {{request.requestNumber}} أُعيد لاستكمال النواقص: {{request.returnReason}}"), group: null },
+    { code: "COOP_STUDY", order: 2, nameAr: "بانتظار دراسة الطلب", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: J(stageFormStudy), stageFormSettings: J({ filler: "EMPLOYEE", audience: "INTERNAL", fillTiming: "AT_STAGE", formType: "BOTH", actionCode: "RAISE_RECOMMENDATION" }), notifications: notifyEmployee("study"), group: "COOP_STUDY_OFFICERS" },
+    { code: "COOP_RECOMMENDATION", order: 3, nameAr: "بانتظار رفع التوصية", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: "[]", stageFormSettings: J({ filler: "EMPLOYEE", audience: "INTERNAL", fillTiming: "AT_STAGE", formType: "PROCEDURE" }), notifications: notifyEmployee("recommendation"), group: "COOP_GM" },
+    { code: "COOP_FINAL_APPROVAL", order: 4, nameAr: "بانتظار الاعتماد النهائي", actorType: "EMPLOYEE_GROUP", isStart: false, isEnd: false, beneficiaryStatus: "UNDER_REVIEW", stageFormSchema: "[]", stageFormSettings: J({ filler: "EMPLOYEE", audience: "INTERNAL", fillTiming: "AT_STAGE", formType: "PROCEDURE" }), notifications: notifyEmployee("approval"), group: "AGRICULTURE_DEPUTY" },
+    { code: "ReturnedForUpdate", order: 5, nameAr: "معاد للتعديل لدى المستفيد", actorType: "APPLICANT", isStart: false, isEnd: false, beneficiaryStatus: "RETURNED_TO_BENEFICIARY", allowApplicantCancel: true, stageFormSchema: J(stageFormBeneficiary), stageFormSettings: J({ filler: "BENEFICIARY", audience: "APPLICANT", fillTiming: "AT_STAGE", formType: "STAGE" }), notifications: notifyBeneficiary("n-returned", "طلبك أُعيد لاستكمال النواقص", "طلبك رقم {{request.requestNumber}} أُعيد لاستكمال النواقص: {{request.returnReason}}"), group: null },
     { code: "ApprovedCompleted", order: 6, nameAr: "مكتمل — صدر خطاب التأييد", actorType: "SYSTEM", isStart: false, isEnd: true, beneficiaryStatus: "COMPLETED", stageFormSchema: "[]", notifications: notifyBeneficiary("n-approved", "صدر خطاب تأييد التمويل", "صدر خطاب تأييد التمويل لطلبك رقم {{request.requestNumber}}، ويمكنك تحميله من طلباتي."), group: null },
     { code: "RejectedFinal", order: 7, nameAr: "مرفوض", actorType: "SYSTEM", isStart: false, isEnd: true, beneficiaryStatus: "COMPLETED", stageFormSchema: "[]", notifications: notifyBeneficiary("n-rejected", "تم رفض طلبك", "تم رفض طلبك رقم {{request.requestNumber}}. السبب: {{request.finalDecisionMessage}}"), group: null },
     { code: "CancelledFinal", order: 8, nameAr: "ملغى من المستفيد", actorType: "APPLICANT", isStart: false, isEnd: true, beneficiaryStatus: "CANCELLED", stageFormSchema: "[]", notifications: notifyBeneficiary("n-cancelled", "تم إلغاء طلبك", "ألغيت طلبك رقم {{request.requestNumber}} بنجاح."), group: null },
@@ -308,6 +309,7 @@ async function main() {
     workflowSteps: J([]),
     workflowId: workflow.id,
     issueCertificate: true,
+    letterTemplate: J(DEFAULT_LETTER_TEMPLATE),
     eligibilityRules: J({
       generalRules: [
         { ruleCode: "CONCURRENT_IN_PROGRESS_POLICY", enabled: true, allowConcurrentInProgress: false },
@@ -352,11 +354,11 @@ async function main() {
       actorName: "موظف دراسة (مثال)",
       submittedAt: new Date().toISOString(),
       fields: [
-        { key: "projectName", label: "اسم المشروع", type: "text", value: "مشروع إنتاج التمور (مثال)", visibleToBeneficiary: true },
-        { key: "projectLocation", label: "موقع المشروع", type: "text", value: "منطقة الرياض — محافظة الخرج (مثال)", visibleToBeneficiary: true },
-        { key: "licenseNumber", label: "رقم الترخيص التشغيلي", type: "text", value: "LIC-EXAMPLE-001", visibleToBeneficiary: true },
-        { key: "licenseDate", label: "تاريخ الترخيص التشغيلي", type: "date", value: `${year}-01-15`, visibleToBeneficiary: true },
-        { key: "addresseeTitle", label: "المسمى الوظيفي للمخاطب", type: "text", value: "الرئيس التنفيذي لصندوق التنمية الزراعي", visibleToBeneficiary: true },
+        { key: "projectName", label: "اسم المشروع", type: "text", value: "مشروع إنتاج التمور (مثال)", visibleToBeneficiary: false },
+        { key: "projectLocation", label: "موقع المشروع", type: "text", value: "منطقة الرياض — محافظة الخرج (مثال)", visibleToBeneficiary: false },
+        { key: "licenseNumber", label: "رقم الترخيص التشغيلي", type: "text", value: "LIC-EXAMPLE-001", visibleToBeneficiary: false },
+        { key: "licenseDate", label: "تاريخ الترخيص التشغيلي", type: "text", value: `${year}-01-15`, visibleToBeneficiary: false },
+        { key: "addresseeTitle", label: "المسمى الوظيفي للمخاطب", type: "text", value: "الرئيس التنفيذي لصندوق التنمية الزراعي", visibleToBeneficiary: false },
         { key: "recommendation", label: "التوصية", type: "textarea", value: "توصي إدارة التعاونيات الزراعية بتأييد تمويل المشروع (مثال).", visibleToBeneficiary: false },
       ],
     },
@@ -392,6 +394,25 @@ async function main() {
       certificateExpiresAt: opts.certificateNumber
         ? new Date(new Date().setFullYear(year + 1))
         : null,
+      letterTemplateSnapshot: opts.certificateNumber
+        ? J({
+            template: DEFAULT_LETTER_TEMPLATE,
+            data: {
+              projectName: "مشروع إنتاج التمور (مثال)",
+              projectLocation: "منطقة الرياض — محافظة الخرج (مثال)",
+              licenseNumber: "LIC-EXAMPLE-001",
+              licenseDate: `${year}-01-15`,
+              addresseeTitle: "الرئيس التنفيذي لصندوق التنمية الزراعي",
+              recommendation: "توصي إدارة التعاونيات الزراعية بتأييد تمويل المشروع (مثال).",
+              coopName: applicant.applicantOrgName,
+              registrationNumber: formData.registrationNumber,
+              crNumber: applicant.applicantCrNumber,
+              fundingEntity: formData.fundingEntity,
+              requestNumber: opts.requestNumber,
+              serviceName: service.name,
+            },
+          })
+        : "",
     };
     const req = await prisma.serviceRequest.upsert({
       where: { requestNumber: opts.requestNumber },

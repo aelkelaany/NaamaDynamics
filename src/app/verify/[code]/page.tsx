@@ -19,7 +19,20 @@ import type { BeneficiaryType } from "@/lib/types";
 interface VerifyResponse {
   valid: boolean;
   expired?: boolean;
+  revoked?: boolean;
+  status?: "ACTIVE" | "EXPIRED" | "REVOKED";
+  statusLabel?: string;
   error?: string;
+  output?: {
+    name: string;
+    type: string;
+    typeLabel: string;
+    number: string;
+    issuedAt: string;
+    expiresAt: string;
+    statusLabel: string;
+    revokeReason?: string | null;
+  } | null;
   certificate?: {
     requestId: string;
     certificateNumber: string;
@@ -65,10 +78,31 @@ export default function VerifyCertificatePage() {
             تعذر التحقق من الوثيقة / الشهادة
           </h1>
           <p className="text-sm text-slate-600">
-            {data?.expired
-              ? "هذه الوثيقة منتهية الصلاحية."
-              : data?.error || "رقم الشهادة غير مسجل أو غير ساري في منصة نما."}
+            {data?.revoked
+              ? `هذا المخرج ملغى${data.output?.revokeReason ? `: ${data.output.revokeReason}` : "."}`
+              : data?.expired
+                ? "هذه الوثيقة منتهية الصلاحية."
+                : data?.error || "رقم الشهادة غير مسجل أو غير ساري في منصة نما."}
           </p>
+          {data?.certificate && (
+            <div className="text-xs text-slate-600 space-y-1">
+              <div>
+                الحالة: <strong>{data.statusLabel || (data.expired ? "منتهٍ" : "غير سارٍ")}</strong>
+                {data.output && (
+                  <> • المخرج: <strong>{data.output.name}</strong> ({data.output.typeLabel})</>
+                )}
+              </div>
+              <div className="font-mono" dir="ltr">{data.certificate.certificateNumber}</div>
+              {data.certificate.expiresAt && (
+                <div>
+                  تاريخ الانتهاء:{" "}
+                  <strong className="font-mono">
+                    {new Date(data.certificate.expiresAt).toLocaleDateString("ar-SA")}
+                  </strong>
+                </div>
+              )}
+            </div>
+          )}
           <Link
             href="/"
             className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#182A36] text-white text-xs font-bold"
@@ -95,7 +129,7 @@ export default function VerifyCertificatePage() {
             </div>
             <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#1B8354] text-white text-xs font-bold">
               <CheckCircle2 className="w-4 h-4" />
-              ساري المفعول
+              {data.statusLabel || "سارٍ"} المفعول
             </span>
           </div>
 
@@ -124,6 +158,11 @@ export default function VerifyCertificatePage() {
                 <div className="font-extrabold text-slate-900 text-sm mt-1">
                   {data.certificate.serviceName}
                 </div>
+                {data.output && (
+                  <div className="text-slate-600 mt-1">
+                    المخرج: <strong>{data.output.name}</strong> • النوع: {data.output.typeLabel} • الحالة: {data.output.statusLabel}
+                  </div>
+                )}
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { validateStageFormSettings } from "@/lib/stage-form-settings";
 
 export async function POST(request: NextRequest) {
   try {
@@ -46,6 +47,7 @@ export async function POST(request: NextRequest) {
         stageFormSchema: body.stageFormSchema
           ? JSON.stringify(body.stageFormSchema)
           : "[]",
+        stageFormSettings: (() => { const v = validateStageFormSettings(body.stageFormSettings); return v ? JSON.stringify(v) : "{}"; })(),
         notifications: body.notifications
           ? typeof body.notifications === "string"
             ? body.notifications
@@ -67,6 +69,17 @@ export async function PUT(request: NextRequest) {
   try {
     const body = await request.json();
     const id = String(body.id || "");
+    let stageFormSettings: string | undefined;
+    if (body.stageFormSettings !== undefined) {
+      const v = validateStageFormSettings(body.stageFormSettings);
+      if (!v) return NextResponse.json({ error: "إعدادات نموذج المرحلة غير صالحة" }, { status: 400 });
+      if (v.actionCode) {
+        const st = await prisma.workflowStage.findUnique({ where: { id }, include: { transitions: true } });
+        if (!st?.transitions.some((t) => t.actionCode === v.actionCode))
+          return NextResponse.json({ error: "القرار المرتبط بنموذج المرحلة غير موجود في إجراءاتها" }, { status: 400 });
+      }
+      stageFormSettings = JSON.stringify(v);
+    }
     if (body.isStart) {
       const existing = await prisma.workflowStage.findUnique({ where: { id } });
       if (existing) {
@@ -98,6 +111,7 @@ export async function PUT(request: NextRequest) {
               ? body.stageFormSchema
               : JSON.stringify(body.stageFormSchema)
             : undefined,
+        stageFormSettings,
         notifications:
           body.notifications !== undefined
             ? typeof body.notifications === "string"

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { identityFromRequest } from "@/lib/demo-identity";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -8,9 +9,13 @@ export async function GET(request: NextRequest) {
   const q = searchParams.get("q")?.trim().toLowerCase();
   const limit = Math.min(Number(searchParams.get("limit") || 40), 100);
 
+  const user = identityFromRequest(request);
+  // صندوق المستخدم: إشعاراته هو فقط؛ المسؤول يرى الكل عند طلب جمهور محدد (صفحة الإدارة)
+  const ownOnly = !(user.role === "ADMIN" && audience);
   const whereClause = {
-    ...(audience && audience !== "ALL" ? { audience } : {}),
-    ...(channel && channel !== "ALL" ? { channel } : {}),
+    ...(ownOnly ? { recipientUserId: user.id, channel: "IN_APP" } : {}),
+    ...(audience && audience !== "ALL" && !ownOnly ? { audience } : {}),
+    ...(channel && channel !== "ALL" && !ownOnly ? { channel } : {}),
   };
 
   const [items, unreadCount] = await Promise.all([
@@ -47,6 +52,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
+  const user = identityFromRequest(request);
   const body = await request.json();
   const { id, markAllRead, audience } = body as {
     id?: string;
@@ -57,7 +63,7 @@ export async function PATCH(request: NextRequest) {
   if (markAllRead) {
     await prisma.notificationLog.updateMany({
       where: {
-        ...(audience && audience !== "ALL" ? { audience } : {}),
+        ...(user.role === "ADMIN" && audience && audience !== "ALL" ? { audience } : { recipientUserId: user.id }),
         isRead: false,
       },
       data: { isRead: true },
@@ -66,8 +72,8 @@ export async function PATCH(request: NextRequest) {
   }
 
   if (id) {
-    await prisma.notificationLog.update({
-      where: { id },
+    await prisma.notificationLog.updateMany({
+      where: { id, ...(user.role === "ADMIN" ? {} : { recipientUserId: user.id }) },
       data: { isRead: true },
     });
     return NextResponse.json({ ok: true });

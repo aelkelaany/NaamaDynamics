@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { serializeService } from "@/lib/serializers";
 import { ensureGeneralRulesSeeded } from "@/lib/general-rules-seed";
 import {
+  applicantMatchesCategory,
   formatRuleConditionText,
   nationalityCodesToLabel,
   ruleAppliesToBeneficiary,
@@ -276,21 +277,30 @@ export async function POST(
         });
       } else if (rule.code === "NATIONALITY") {
         const mode = binding.nationalityMode || "ALL";
-        const actualCode = String(data.nationalityCode || "SA");
         const actualAr = String(data.nationalityAr || "سعودي");
         const allowed = binding.allowedNationalities || [];
-        const passed = mode === "ALL" || allowed.includes(actualCode);
+        const profile = {
+          nationalityCode: String(data.nationalityCode || "SA"),
+          iqamaValid: data.iqamaValid !== false,
+        };
+        // منطق «أو»: انطباق فئة واحدة يكفي، والقبائل النازحة فئة كغيرها
+        // تعيدها بيانات الهوية فيُقبل صاحبها مباشرة.
+        const matched = allowed.find((c) => applicantMatchesCategory(profile, c));
+        const passed = mode === "ALL" || Boolean(matched);
         items.push({
           key: rule.code,
           title: rule.nameAr,
           conditionText,
           passed,
+          status: passed ? "PASSED" : "FAILED",
           details:
             mode === "ALL"
-              ? `الجنسية (${actualAr}) مقبولة (الخدمة متاحة لجميع الجنسيات).`
-              : passed
-                ? `الجنسية (${actualAr}) مطابقة للجنسيات المسموحة.`
-                : `الجنسية (${actualAr}) غير مشمولة ضمن (${nationalityCodesToLabel(allowed)}).`,
+              ? `الحالة (${actualAr}) مقبولة (الخدمة متاحة لجميع الجنسيات والحالات).`
+              : matched
+                ? `الحالة (${actualAr}) منطبقة على فئة مسموحة (${nationalityCodesToLabel([matched])}).`
+                : profile.nationalityCode === "RESIDENT" && !profile.iqamaValid
+                  ? "الإقامة منتهية: يشترط إقامة نظامية سارية."
+                  : `الحالة (${actualAr}) غير مشمولة ضمن الفئات المسموحة (متاح ${nationalityCodesToLabel(allowed)}).`,
           source: wso2Res.gateway,
         });
       } else {

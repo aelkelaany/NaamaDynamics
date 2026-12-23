@@ -65,7 +65,7 @@ export default function RequestPaymentSimulatorPage() {
       .finally(() => setLoading(false));
   }, [requestId]);
 
-  const handleConfirmPayment = async () => {
+  const handleConfirmPayment = async (outcome: "SUCCESS" | "FAILURE" = "SUCCESS") => {
     if (!reqData) return;
     setPaying(true);
     setErrorMsg(null);
@@ -76,6 +76,7 @@ export default function RequestPaymentSimulatorPage() {
         body: JSON.stringify({
           action: "CONFIRM_PAYMENT",
           paymentMethod: selectedMethod,
+          paymentOutcome: outcome,
         }),
       });
       if (!res.ok) {
@@ -83,8 +84,12 @@ export default function RequestPaymentSimulatorPage() {
         setErrorMsg(err.error || "تعذر إتمام عملية السداد.");
         return;
       }
-      const updated = (await res.json()) as ParsedRequest;
+      const updated = (await res.json()) as ParsedRequest & { paymentFailed?: boolean };
       setReqData(updated);
+      if (updated.paymentFailed) {
+        setErrorMsg("فشلت محاولة الدفع المحاكاة، وبقي الطلب في مرحلته. يمكنك إعادة المحاولة.");
+        return;
+      }
       setPaidMethodCode(selectedMethod);
     } catch {
       setErrorMsg("حدث خطأ أثناء الاتصال ببوابة الدفع.");
@@ -382,7 +387,7 @@ export default function RequestPaymentSimulatorPage() {
               <button
                 type="button"
                 disabled={paying}
-                onClick={handleConfirmPayment}
+                onClick={() => handleConfirmPayment("SUCCESS")}
                 className="w-full py-3.5 rounded-xl bg-[#1B8354] hover:bg-[#146C43] text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer disabled:opacity-60"
               >
                 {paying ? (
@@ -400,6 +405,17 @@ export default function RequestPaymentSimulatorPage() {
                   </>
                 )}
               </button>
+              <button
+                type="button"
+                disabled={paying}
+                onClick={() => handleConfirmPayment("FAILURE")}
+                className="w-full py-2.5 rounded-xl border border-rose-300 text-rose-700 text-xs font-extrabold transition cursor-pointer disabled:opacity-60"
+              >
+                تجربة دفع فاشل (محاكاة بيئة تجريبية — لا ينقل الطلب)
+              </button>
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 font-bold">
+                دفع محاكى في البيئة التجريبية: الفاتورة والإيصال والانتقال يعملون فعليًا داخل المنصة، والربط ببوابة دفع حقيقية عقد تكامل لاحق.
+              </p>
             </div>
 
             {/* Left: Invoice Summary */}

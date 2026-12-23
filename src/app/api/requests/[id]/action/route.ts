@@ -1,10 +1,14 @@
+import { collectAttachmentIds, missingApplicantFields, missingFieldsError, missingStageFields } from "@/lib/server-validation";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { serializeRequest } from "@/lib/serializers";
 import { advanceWorkflow } from "@/lib/workflow-engine";
 import { unpackFormSchema } from "@/lib/rules-engine";
 import { executeServerApiRules } from "@/lib/server-api-rules";
-import { dispatchStageNotifications } from "@/lib/notification-engine";
+import { dispatchStageNotifications, notifyRequestEvent, stageGroupCodes } from "@/lib/notification-engine";
+import { identityFromRequest, isBeneficiaryOwner } from "@/lib/demo-identity";
+import { parseStageFormSettings } from "@/lib/stage-form-settings";
+import { computeOutputIssuance, issueAndPersistOutputs } from "@/lib/service-outputs-server";
 import type {
   WorkflowStepDef,
   StageFormField,
@@ -29,8 +33,12 @@ export async function POST(
       stageFormValues,
       paymentAmount,
       paymentMethod,
+      paymentOutcome,
       applicantNationalId,
     } = body;
+    // اسم المنفذ من الهوية التجريبية المسجلة، لا من جسم الطلب
+    const user = identityFromRequest(request);
+    const actorNameFromIdentity = user.name;
 
     const reqRecord = await prisma.serviceRequest.findUnique({
       where: { id },
@@ -55,7 +63,9 @@ export async function POST(
 
     // إلغاء الطلب بيد المستفيد وهو عنده فقط (مسودة أو معاد للتعديل) — لا الموظف، ولا وهو تحت الإجراء
     if (action === "CANCEL_BY_BENEFICIARY") {
-      if (!applicantNationalId || String(applicantNationalId) !== reqRecord.applicantNationalId) {
+      const ownerByIdentity = isBeneficiaryOwner(user, reqRecord);
+      const ownerByNationalId = applicantNationalId && String(applicantNationalId) === reqRecord.applicantNationalId;
+      if (!ownerByIdentity && !ownerByNationalId) {
         return NextResponse.json(
           { error: "لا يمكن إلغاء الطلب إلا من مقدم الطلب نفسه." },
           { status: 403 }
@@ -73,6 +83,13 @@ export async function POST(
       if (!atBeneficiary) {
         return NextResponse.json(
           { error: "لا يمكن إلغاء الطلب وهو تحت الإجراء؛ الإلغاء متاح فقط عندما يكون الطلب عند المستفيد (مسودة أو معاد للتعديل)." },
+          { status: 400 }
+        );
+      }
+      // سبب الإلغاء اختياري، وإلزامي فقط إن كان الطلب مدفوعًا ويترتب استرجاع
+      if (reqRecord.paymentStatus === "PAID" && (!comment || !String(comment).trim())) {
+        return NextResponse.json(
+          { error: "سبب الإلغاء إلزامي لأن الطلب مدفوع وسيترتب على الإلغاء استرجاع المبلغ." },
           { status: 400 }
         );
       }
@@ -98,6 +115,7 @@ export async function POST(
           beneficiaryStatus: "CANCELLED",
           finalOutcomeLabel: "ملغى",
           finalDecisionMessage: "ألغى المستفيد الطلب.",
+          paymentStatus: reqRecord.paymentStatus === "PAID" ? "REFUNDED" : reqRecord.paymentInvoiceNo ? "CANCELLED" : reqRecord.paymentStatus,
           returnReason: null,
           assignedToUser: null,
           ...(cancelledStage
@@ -106,6 +124,10 @@ export async function POST(
         },
         include: { logs: { orderBy: { createdAt: "asc" } } },
       });
+      await notifyRequestEvent({
+        request: updated, title: `أُلغي طلبك رقم ${updated.requestNumber}`,
+        message: updated.paymentStatus === "REFUNDED" ? "أُلغي الطلب واسترُجع مبلغ الدفع المحاكى." : "أُلغي الطلب بناءً على طلبك.",
+      }).catch(() => {});
       if (cancelledStage) {
         await dispatchStageNotifications({
           stageId: cancelledStage.id,
@@ -135,20 +157,22 @@ export async function POST(
       } catch {
         allowedGroupIds = [];
       }
-      if (allowedGroupIds.length > 0 && actorUsername) {
-        const hasAccess = await prisma.groupMember.findFirst({
-          where: {
-            username: String(actorUsername),
-            isActive: true,
-            groupId: { in: allowedGroupIds },
-          },
-          select: { id: true },
-        });
-        if (!hasAccess) {
+      // صلاحية المرحلة فعليًا: موظف مجموعات المرحلة/الانتقال فقط (والمسؤول استثناء إداري)
+      if (transition.fromStage.actorType === "EMPLOYEE_GROUP" && user.role !== "ADMIN") {
+        if (user.role !== "EMPLOYEE") {
+          return NextResponse.json({ error: "تنفيذ مراحل المعالجة من صلاحية موظف المرحلة." }, { status: 403 });
+        }
+        const stageCodes = await stageGroupCodes(transition.fromStageId);
+        let allowedCodes = stageCodes;
+        if (allowedGroupIds.length > 0) {
+          const groups = await prisma.employeeGroup.findMany({
+            where: { id: { in: allowedGroupIds } }, select: { code: true },
+          });
+          allowedCodes = groups.map((g) => g.code);
+        }
+        if (allowedCodes.length > 0 && !user.groupCodes.some((g) => allowedCodes.includes(g))) {
           return NextResponse.json(
-            {
-              error: `عذراً، الإجراء "${transition.actionNameAr}" مقصور على مجموعات وظيفية محددة وليس لديك صلاحية تنفيذه.`,
-            },
+            { error: `عذراً، الإجراء "${transition.actionNameAr}" مقصور على مجموعة المرحلة المختصة وليس لديك صلاحية تنفيذه.` },
             { status: 403 }
           );
         }
@@ -223,6 +247,7 @@ export async function POST(
       // إجراءات مرحلة المستفيد (تقديم / حفظ مسودة / إلغاء) ينفذها مقدم الطلب نفسه لا الموظف
       if (
         fromBeneficiaryStage &&
+        !isBeneficiaryOwner(user, reqRecord) &&
         (!applicantNationalId || String(applicantNationalId) !== reqRecord.applicantNationalId)
       ) {
         return NextResponse.json(
@@ -233,8 +258,12 @@ export async function POST(
       const isSaveDraftAction =
         actionCodeUpper.includes("DRAFT") || actionName.includes("حفظ مسودة");
       let nextStatus: string = "IN_PROGRESS";
+      const targetFormSettings = targetStage ? parseStageFormSettings(targetStage.stageFormSettings, targetStage.actorType) : null;
+      const targetNeedsBeneficiaryForm = Boolean(targetStage && targetFormSettings?.filler === "BENEFICIARY" && !targetStage.isEnd && targetStage.stageFormSchema && targetStage.stageFormSchema !== "[]");
       if (isSaveDraftAction) {
         nextStatus = "DRAFT";
+      } else if (targetNeedsBeneficiaryForm && !isRejectAction && !isCancelAction) {
+        nextStatus = "RETURNED_FOR_EDIT";
       } else if (isCancelAction) {
         nextStatus = "CANCELLED";
       } else if (isReturnToBeneficiaryAction) {
@@ -255,29 +284,50 @@ export async function POST(
       } catch {
         stageFields = [];
       }
+      const fromFormSettings = parseStageFormSettings(transition.fromStage.stageFormSettings, transition.fromStage.actorType);
+      const executorIsBeneficiary = isBeneficiaryOwner(user, reqRecord);
+      // نموذج المرحلة يُطالب به من يعبّئه فقط: موظف المرحلة أو المستفيد أثناء الإجراء
+      const stageFormAppliesToExecutor =
+        (fromFormSettings.filler === "BENEFICIARY") === executorIsBeneficiary &&
+        (!fromFormSettings.actionCode || fromFormSettings.actionCode === transition.actionCode);
 
       const incomingStageValues: Record<string, unknown> =
         stageFormValues && typeof stageFormValues === "object"
           ? (stageFormValues as Record<string, unknown>)
           : {};
 
-      // Validate required stage form fields on forward transitions (skip on reject/return/hold)
-      if (!isReturnAction && !isRejectAction && !isHoldAction && stageFields.length > 0) {
-        for (const fld of stageFields) {
-          if (!fld.required) continue;
-          const val = incomingStageValues[fld.key];
-          const isEmpty =
-            val === undefined ||
-            val === null ||
-            val === "" ||
-            (Array.isArray(val) && val.length === 0) ||
-            (fld.type === "checkbox" && val !== true);
-          if (isEmpty) {
-            return NextResponse.json(
-              { error: `الحقل "${fld.label}" مطلوب في نموذج هذه المرحلة.` },
-              { status: 400 }
-            );
-          }
+      // بوابة الدفع: لا اعتماد/انتقال للأمام قبل سداد مستحق (الدفع المحاكى يعمل فعليًا)
+      if (
+        !isReturnAction && !isRejectAction && !isHoldAction && !isCancelAction && !isSaveDraftAction &&
+        reqRecord.paymentInvoiceNo && (reqRecord.paymentAmount ?? 0) > 0 &&
+        reqRecord.paymentStatus !== "PAID"
+      ) {
+        return NextResponse.json(
+          { error: `لا يمكن اعتماد الطلب أو نقله قبل سداد الفاتورة ${reqRecord.paymentInvoiceNo} بمبلغ ${reqRecord.paymentAmount} ر.س (دفع محاكى في البيئة التجريبية).` },
+          { status: 400 }
+        );
+      }
+
+      // بوابة الاعتماد/الانتقال: نموذج المرحلة + أقسام «يُعبَّأ عند مرحلته» المرتبطة بها
+      if (!isReturnAction && !isRejectAction && !isHoldAction) {
+        const { steps: snapSteps, businessRules: snapRules } = unpackFormSchema(reqRecord.formSchemaSnapshot);
+        const mergedData = {
+          ...JSON.parse(reqRecord.formData || "{}"),
+          ...(updatedFormData || {}),
+          ...incomingStageValues,
+        };
+        const missing = [
+          ...(stageFormAppliesToExecutor && fromFormSettings.formType !== "PROCEDURE" && stageFields.length > 0 ? missingStageFields(stageFields, incomingStageValues) : []),
+          ...(fromFormSettings.formType === "STAGE" ? [] : missingApplicantFields(snapSteps, snapRules, mergedData, reqRecord.applicantType as never, true, {
+            kind: "STAGE",
+            stageCode: transition.fromStage.code,
+          })),
+        ];
+        if (missing.length > 0) {
+          return NextResponse.json(
+            { error: missingFieldsError(missing), missingFields: missing },
+            { status: 400 }
+          );
         }
       }
 
@@ -305,7 +355,7 @@ export async function POST(
               label: fld.label,
               type: fld.type,
               value: val,
-              visibleToBeneficiary: fromBeneficiaryStage ? true : Boolean(fld.visibleToBeneficiary),
+              visibleToBeneficiary: fromFormSettings.audience === "APPLICANT" || fromFormSettings.filler === "BENEFICIARY" ? true : Boolean(fld.visibleToBeneficiary),
             };
           });
 
@@ -313,7 +363,7 @@ export async function POST(
           existingStageFormData[transition.fromStage.code] = {
             stageCode: transition.fromStage.code,
             stageName: transition.fromStage.nameAr,
-            actorName: actorName || (fromBeneficiaryStage ? reqRecord.applicantName : "موظف المعالجة"),
+            actorName: fromBeneficiaryStage ? reqRecord.applicantName : actorNameFromIdentity,
             submittedAt: new Date().toISOString(),
             fields: submittedFields,
           };
@@ -357,7 +407,8 @@ export async function POST(
         nextBeneficiaryStatus = "AWAITING_PAYMENT";
       } else if (
         explicitBenStatus === "RETURNED_TO_BENEFICIARY" ||
-        isReturnToBeneficiaryAction
+        isReturnToBeneficiaryAction ||
+        targetNeedsBeneficiaryForm
       ) {
         nextBeneficiaryStatus = "RETURNED_TO_BENEFICIARY";
       } else if (
@@ -394,6 +445,9 @@ export async function POST(
       let nextPaymentAmount: number | null = reqRecord.paymentAmount ?? null;
       let nextPaymentInvoiceNo: string | null = reqRecord.paymentInvoiceNo ?? null;
       let nextPaymentStatus: string | null = reqRecord.paymentStatus ?? null;
+      if (isRejectAction || isCancelAction) {
+        nextPaymentStatus = reqRecord.paymentStatus === "PAID" ? "REFUNDED" : reqRecord.paymentInvoiceNo ? "CANCELLED" : nextPaymentStatus;
+      }
       if (nextBeneficiaryStatus === "AWAITING_PAYMENT") {
         const parsedFee =
           paymentAmount !== undefined && paymentAmount !== null && !Number.isNaN(Number(paymentAmount))
@@ -409,23 +463,21 @@ export async function POST(
         );
       }
 
-      let nextCertNumber: string | null = reqRecord.certificateNumber ?? null;
-      let nextCertIssuedAt: Date | null = reqRecord.certificateIssuedAt ?? null;
-      let nextCertExpiresAt: Date | null = reqRecord.certificateExpiresAt ?? null;
-      if (
-        nextBeneficiaryStatus === "COMPLETED" &&
-        finalOutcomeLabel === "مقبول" &&
-        reqRecord.service.issueCertificate !== false
-      ) {
-        const now = new Date();
-        const expires = new Date(now);
-        expires.setFullYear(expires.getFullYear() + 1);
-        nextCertNumber =
-          reqRecord.certificateNumber ||
-          `MEWA-${now.getFullYear()}-${Math.floor(100000 + Math.random() * 899999)}`;
-        nextCertIssuedAt = reqRecord.certificateIssuedAt ?? now;
-        nextCertExpiresAt = reqRecord.certificateExpiresAt ?? expires;
-        logCommentParts.push(`تم إصدار الشهادة الرسمية رقم ${nextCertNumber}`);
+      // المخرجات المتعددة: إصدار حتمي لمخرجات مرحلة الهدف، ومخرجات COMPLETED
+      // عند الاكتمال المقبول، بلا تكرار لنفس المخرج، وصلاحية كل مخرج بأيامه.
+      // المخرج الأساسي (الأول) ينعكس على حقول الشهادة/لقطة القالب الحالية.
+      const completedAccepted =
+        nextBeneficiaryStatus === "COMPLETED" && finalOutcomeLabel === "مقبول";
+      const issuance = await computeOutputIssuance({
+        request: reqRecord,
+        targetStageCode: targetStage?.code || transition.toStageCode,
+        completedAccepted,
+        stageFormData: existingStageFormData,
+      });
+      for (const issuedOutput of issuance.newlyIssued) {
+        logCommentParts.push(
+          `تم إصدار مخرج «${issuedOutput.name}» رقم ${issuedOutput.number} (ينتهي ${new Date(issuedOutput.expiresAt).toLocaleDateString("ar-SA")})`
+        );
       }
 
       await prisma.requestLog.create({
@@ -434,9 +486,8 @@ export async function POST(
           stepIndex: transition.fromStage.order,
           stepName: transition.fromStage.nameAr,
           stepType: "HUMAN",
-          actorName:
-            actorName || (fromBeneficiaryStage ? reqRecord.applicantName : "موظف المعالجة"),
-          actorRole: fromBeneficiaryStage ? "المستفيد" : actorRole || "مجموعة موظفين",
+          actorName: fromBeneficiaryStage ? reqRecord.applicantName : actorNameFromIdentity,
+          actorRole: fromBeneficiaryStage ? "المستفيد" : user.roleLabel,
           action: transition.actionCode,
           comment: logCommentParts.join(" — "),
         },
@@ -455,15 +506,25 @@ export async function POST(
           paymentAmount: nextPaymentAmount,
           paymentInvoiceNo: nextPaymentInvoiceNo,
           paymentStatus: nextPaymentStatus,
-          certificateNumber: nextCertNumber,
-          certificateIssuedAt: nextCertIssuedAt,
-          certificateExpiresAt: nextCertExpiresAt,
+          certificateNumber: issuance.certificateNumber,
+          certificateIssuedAt: issuance.certificateIssuedAt,
+          certificateExpiresAt: issuance.certificateExpiresAt,
+          letterTemplateSnapshot: issuance.letterTemplateSnapshot,
+          issuedOutputs: JSON.stringify(issuance.issuedOutputs),
           stageFormData: JSON.stringify(existingStageFormData),
           assignedToUser: nextAssignedToUser,
         },
         include: { logs: { orderBy: { createdAt: "asc" } } },
       });
 
+      await notifyRequestEvent({
+        request: updated,
+        title: isRejectAction ? `رُفض طلبك رقم ${updated.requestNumber}` : isReturnAction ? `أُعيد طلبك رقم ${updated.requestNumber} للاستكمال` : `تحديث على طلبك رقم ${updated.requestNumber}`,
+        message: `${comment?.trim() || `انتقل الطلب إلى مرحلة «${targetName}».`}${nextPaymentStatus === "REFUNDED" ? " واسترُجع مبلغ الدفع المحاكى." : ""}`,
+        stageCode: targetStage?.code || transition.toStageCode,
+        stageName: targetName,
+        toGroupCodes: targetStage ? await stageGroupCodes(targetStage.id) : [],
+      }).catch(() => {});
       if (targetStage) {
         await dispatchStageNotifications({
           stageId: targetStage.id,
@@ -478,6 +539,34 @@ export async function POST(
     }
 
     if (action === "CONFIRM_PAYMENT") {
+      if (user.role === "BENEFICIARY" && !isBeneficiaryOwner(user, reqRecord)) {
+        return NextResponse.json({ error: "الدفع من صلاحية مقدم الطلب نفسه." }, { status: 403 });
+      }
+      if (!reqRecord.paymentInvoiceNo || reqRecord.paymentStatus === "PAID") {
+        return NextResponse.json({ error: "لا توجد فاتورة مستحقة غير مسددة على هذا الطلب." }, { status: 400 });
+      }
+      // دفع محاكى قابل للتجربة نجاحًا وفشلًا: الفشل لا ينقل الطلب
+      if (paymentOutcome === "FAILURE") {
+        await prisma.requestLog.create({
+          data: {
+            requestId: id, stepIndex: reqRecord.currentStepIndex,
+            stepName: reqRecord.currentStageName || "الدفع المحاكى", stepType: "WSO2",
+            actorName: reqRecord.applicantName, actorRole: "المستفيد",
+            action: "PAYMENT_FAILED",
+            comment: `فشلت محاولة سداد الفاتورة ${reqRecord.paymentInvoiceNo} (محاكاة بيئة تجريبية) وبقي الطلب في مرحلته.`,
+          },
+        });
+        const failed = await prisma.serviceRequest.update({
+          where: { id },
+          data: { paymentStatus: "FAILED", paymentMethod: paymentMethod || "SADAD" },
+          include: { logs: { orderBy: { createdAt: "asc" } } },
+        });
+        await notifyRequestEvent({
+          request: failed, title: `فشل سداد فاتورة طلبك رقم ${failed.requestNumber}`,
+          message: "فشلت محاولة الدفع المحاكاة، ويمكنك إعادة المحاولة. لم يتغير موضع طلبك.",
+        }).catch(() => {});
+        return NextResponse.json({ ...serializeRequest(failed), paymentFailed: true });
+      }
       const stages = reqRecord.service.workflow?.stages || [];
       const currentSmStage = reqRecord.currentStageCode
         ? stages.find((s) => s.code === reqRecord.currentStageCode)
@@ -531,6 +620,8 @@ export async function POST(
         data: {
           paymentStatus: "PAID",
           paymentRef,
+          paymentReceiptNo: `RCPT-${paymentRef}`,
+          paymentMethod: paymentMethod || "SADAD",
           paidAt,
           status: "IN_PROGRESS",
           beneficiaryStatus: "UNDER_REVIEW",
@@ -544,6 +635,16 @@ export async function POST(
         include: { logs: { orderBy: { createdAt: "asc" } } },
       });
 
+      if (nextStageFromPayment) {
+        await issueAndPersistOutputs({ requestId: id, targetStageCode: nextStageFromPayment.code }).catch(
+          (err) => console.error("Payment output issuance error:", err)
+        );
+      }
+      await notifyRequestEvent({
+        request: updated, title: `تم سداد فاتورة طلبك رقم ${updated.requestNumber}`,
+        message: `سُددت الفاتورة ${updated.paymentInvoiceNo} بمبلغ ${updated.paymentAmount ?? 0} ر.س (دفع محاكى)، وإيصالك رقم ${updated.paymentReceiptNo}.`,
+        toGroupCodes: nextStageFromPayment ? await stageGroupCodes(nextStageFromPayment.id) : [],
+      }).catch(() => {});
       if (nextStageFromPayment) {
         await dispatchStageNotifications({
           stageId: nextStageFromPayment.id,
@@ -561,13 +662,19 @@ export async function POST(
     const currentStep = steps[reqRecord.currentStepIndex];
 
     if (action === "APPROVE") {
+      if (user.role !== "EMPLOYEE" && user.role !== "ADMIN") {
+        return NextResponse.json({ error: "الاعتماد من صلاحية موظف المرحلة." }, { status: 403 });
+      }
+      if (reqRecord.paymentInvoiceNo && (reqRecord.paymentAmount ?? 0) > 0 && reqRecord.paymentStatus !== "PAID") {
+        return NextResponse.json({ error: "لا اعتماد قبل سداد الفاتورة المستحقة (دفع محاكى)." }, { status: 400 });
+      }
       await prisma.requestLog.create({
         data: {
           requestId: id,
           stepIndex: reqRecord.currentStepIndex,
           stepName: currentStep?.name || "خطوة مراجعة",
           stepType: "HUMAN",
-          actorName: actorName || "موظف المعالجة",
+          actorName: actorNameFromIdentity,
           actorRole: actorRole || currentStep?.assignedRole || "مراجع",
           action: "APPROVED",
           comment: comment || "تمت الموافقة وإحالة الطلب للخطوة التالية.",
@@ -583,17 +690,30 @@ export async function POST(
       });
 
       const advanced = await advanceWorkflow(id);
+      if (advanced?.status === "COMPLETED") {
+        await issueAndPersistOutputs({ requestId: id, completedAccepted: true }).catch(
+          (err) => console.error("Legacy output issuance error:", err)
+        );
+        const withOutputs = await prisma.serviceRequest.findUnique({
+          where: { id },
+          include: { logs: { orderBy: { createdAt: "asc" } } },
+        });
+        return NextResponse.json(serializeRequest(withOutputs!));
+      }
       return NextResponse.json(serializeRequest(advanced!));
     }
 
     if (action === "REJECT") {
+      if (user.role !== "EMPLOYEE" && user.role !== "ADMIN") {
+        return NextResponse.json({ error: "الرفض من صلاحية موظف المرحلة." }, { status: 403 });
+      }
       await prisma.requestLog.create({
         data: {
           requestId: id,
           stepIndex: reqRecord.currentStepIndex,
           stepName: currentStep?.name || "خطوة مراجعة",
           stepType: "HUMAN",
-          actorName: actorName || "موظف المعالجة",
+          actorName: actorNameFromIdentity,
           actorRole: actorRole || currentStep?.assignedRole || "مراجع",
           action: "REJECTED",
           comment: comment || "تم رفض الطلب.",
@@ -604,6 +724,7 @@ export async function POST(
         where: { id },
         data: {
           status: "REJECTED",
+          paymentStatus: reqRecord.paymentStatus === "PAID" ? "REFUNDED" : reqRecord.paymentInvoiceNo ? "CANCELLED" : reqRecord.paymentStatus,
           beneficiaryStatus: "COMPLETED",
           finalOutcomeLabel: "مرفوض",
           finalDecisionMessage: comment || "تم رفض الطلب.",
@@ -616,13 +737,16 @@ export async function POST(
     }
 
     if (action === "RETURN") {
+      if (user.role !== "EMPLOYEE" && user.role !== "ADMIN") {
+        return NextResponse.json({ error: "الإعادة من صلاحية موظف المرحلة." }, { status: 403 });
+      }
       await prisma.requestLog.create({
         data: {
           requestId: id,
           stepIndex: reqRecord.currentStepIndex,
           stepName: currentStep?.name || "خطوة مراجعة",
           stepType: "HUMAN",
-          actorName: actorName || "موظف المعالجة",
+          actorName: actorNameFromIdentity,
           actorRole: actorRole || currentStep?.assignedRole || "مراجع",
           action: "RETURNED",
           comment: comment || "يرجى استكمال النواقص وتعديل البيانات وإعادة الإرسال.",
@@ -643,8 +767,27 @@ export async function POST(
     }
 
     if (action === "RESUBMIT") {
+      if (user.role === "BENEFICIARY" && !isBeneficiaryOwner(user, reqRecord)) {
+        return NextResponse.json({ error: "إعادة الإرسال من صلاحية مقدم الطلب نفسه." }, { status: 403 });
+      }
       const nextFormData = updatedFormData || JSON.parse(reqRecord.formData || "{}");
-      const { businessRules } = unpackFormSchema(reqRecord.formSchemaSnapshot);
+      const { steps: snapshotSteps, businessRules } = unpackFormSchema(reqRecord.formSchemaSnapshot);
+      // بوابة إعادة الإرسال: تحقق خادمي من نموذج المستفيد كاملًا قبل أي حفظ أو انتقال
+      {
+        const missing = missingApplicantFields(
+          snapshotSteps,
+          businessRules,
+          nextFormData || {},
+          reqRecord.applicantType as never,
+          true
+        );
+        if (missing.length > 0) {
+          return NextResponse.json(
+            { error: missingFieldsError(missing), missingFields: missing },
+            { status: 400 }
+          );
+        }
+      }
 
       const beforeRes = await executeServerApiRules({
         rules: businessRules,
@@ -692,15 +835,14 @@ export async function POST(
         }
         const incoming: Record<string, unknown> =
           stageFormValues && typeof stageFormValues === "object" ? stageFormValues : {};
-        for (const fld of beneficiaryFields) {
-          if (!fld.required) continue;
-          const val = incoming[fld.key];
-          if (val === undefined || val === null || val === "" || (fld.type === "checkbox" && val !== true)) {
-            return NextResponse.json(
-              { error: `الحقل "${fld.label}" مطلوب في نموذج الاستكمال.` },
-              { status: 400 }
-            );
-          }
+        const curSettings = parseStageFormSettings(currentSmStage.stageFormSettings, currentSmStage.actorType);
+        if (curSettings.filler !== "BENEFICIARY") beneficiaryFields = [];
+        const missingStage = missingStageFields(beneficiaryFields, incoming);
+        if (missingStage.length > 0) {
+          return NextResponse.json(
+            { error: missingFieldsError(missingStage), missingFields: missingStage },
+            { status: 400 }
+          );
         }
         const submitted = beneficiaryFields
           .filter((fld) => {
@@ -765,6 +907,11 @@ export async function POST(
         },
       });
 
+      if (reviewStage) {
+        await issueAndPersistOutputs({ requestId: id, targetStageCode: reviewStage.code }).catch(
+          (err) => console.error("Resubmit output issuance error:", err)
+        );
+      }
       const refreshed = await prisma.serviceRequest.findUnique({
         where: { id },
         include: { logs: { orderBy: { createdAt: "asc" } } },
@@ -785,6 +932,16 @@ export async function POST(
 
     if (action === "RETRY_WSO2") {
       const advanced = await advanceWorkflow(id);
+      if (advanced?.status === "COMPLETED") {
+        await issueAndPersistOutputs({ requestId: id, completedAccepted: true }).catch(
+          (err) => console.error("Legacy output issuance error:", err)
+        );
+        const withOutputs = await prisma.serviceRequest.findUnique({
+          where: { id },
+          include: { logs: { orderBy: { createdAt: "asc" } } },
+        });
+        return NextResponse.json(serializeRequest(withOutputs!));
+      }
       return NextResponse.json(serializeRequest(advanced!));
     }
 

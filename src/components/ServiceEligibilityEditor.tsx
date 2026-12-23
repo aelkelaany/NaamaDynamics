@@ -151,6 +151,7 @@ export function ServiceEligibilityEditor({
     const next = current.includes(natCode)
       ? current.filter((c) => c !== natCode)
       : [...current, natCode];
+    if (next.length === 0) return; // لا يُحفظ وضع «تحديد فئات معينة» فارغًا
     upsertBinding(rule, {
       nationalityMode: "SPECIFIC",
       allowedNationalities: next,
@@ -323,7 +324,7 @@ export function ServiceEligibilityEditor({
                           }
                           className="accent-[#1B8354]"
                         />
-                        <span>لا يشترط جنسية محددة (متاح للجميع)</span>
+                        <span>لا يشترط فئة محددة (متاح للجميع)</span>
                       </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer font-bold">
                         <input
@@ -341,7 +342,7 @@ export function ServiceEligibilityEditor({
                           }
                           className="accent-[#1B8354]"
                         />
-                        <span>تحديد جنسيات معينة</span>
+                        <span>تحديد فئات معينة (يكفي انطباق فئة واحدة)</span>
                       </label>
                     </div>
 

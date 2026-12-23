@@ -18,6 +18,7 @@ import {
 import { useNafath } from "./NafathContext";
 import { BENEFICIARY_LABELS } from "@/lib/types";
 import { NotificationBell } from "./NotificationBell";
+import { DemoIdentitySwitcher } from "./DemoIdentitySwitcher";
 import { NaamaOfficialLogo } from "./NaamaBrandMarks";
 
 export function NaamaHeader() {
@@ -103,6 +104,7 @@ export function NaamaHeader() {
           </div>
 
           <div className="flex items-center gap-3 text-slate-600">
+            <DemoIdentitySwitcher />
             <NotificationBell audience="BENEFICIARY" />
             <button
               onClick={() => openNafathModal()}

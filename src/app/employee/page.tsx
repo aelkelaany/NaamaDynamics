@@ -10,19 +10,20 @@ export default function EmployeeInboxPage() {
   const [requests, setRequests] = useState<ParsedRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterMode, setFilterMode] = useState<"ACTIONABLE" | "ALL">("ACTIONABLE");
+  const [environment, setEnvironment] = useState("PRODUCTION");
 
   useEffect(() => {
     async function load() {
       setLoading(true);
       try {
-        const res = await fetch("/api/requests");
+        const res = await fetch(`/api/requests?environment=${environment}`);
         setRequests((await res.json()) as ParsedRequest[]);
       } finally {
         setLoading(false);
       }
     }
     load();
-  }, []);
+  }, [environment]);
 
   const displayed =
     filterMode === "ACTIONABLE"
@@ -89,6 +90,12 @@ export default function EmployeeInboxPage() {
           >
             جميع الطلبات ({requests.length})
           </button>
+          <select value={environment} onChange={(e) => setEnvironment(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold cursor-pointer" title="بيئة الطلبات — لا تختلط التجربة والجودة بالإنتاج">
+            <option value="PRODUCTION">الإنتاج</option>
+            <option value="TEST">البيئة التجريبية</option>
+            <option value="QUALITY">بيئة الجودة</option>
+            <option value="ALL">كل البيئات</option>
+          </select>
         </div>
 
         {loading ? (

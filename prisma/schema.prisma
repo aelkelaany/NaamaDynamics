@@ -98,7 +98,8 @@ model WorkflowStage {
   wso2EndpointPath     String?
   wso2RequestTemplate  String?
   wso2ResponseMapping  String?
-  stageFormSchema      String            @default("[]") // JSON array of StageFormField for employee task forms
+  stageFormSchema      String            @default("[]") // JSON array of StageFormField
+  stageFormSettings    String            @default("{}") // JSON StageFormSettings: filler/audience/fillTiming/actionCode
   notifications        String            @default("[]") // JSON array of StageNotificationRule
   beneficiaryStatus    String            @default("UNDER_REVIEW") // UNDER_REVIEW | RETURNED_TO_BENEFICIARY | AWAITING_PAYMENT | COMPLETED
   transitions          StageTransition[]
@@ -197,13 +198,26 @@ model Service {
   userGuideUrlEn      String           @default("") // دليل الاستخدام بالإنجليزية
   tagsEn              String           @default("[]") // JSON array: علامات الخدمة بالإنجليزية
   serviceLanguage     String           @default("") // لغة الخدمة
+  slaAgreementUrl     String           @default("") // رابط اتفاقية مستوى الخدمة
   beneficiarySubTypes String           @default("") // التفريعات الفرعية لأنواع المستفيدين (مفصولة بفواصل)
   serviceSteps        String           @default("[]") // JSON array of {descriptionAr, descriptionEn, sortOrder, isActive}
   attachments         String           @default("[]") // JSON array of {descriptionAr, descriptionEn, sortOrder, isActive, isRequired}
   faqs                String           @default("[]") // JSON array of {questionAr, answerAr, questionEn, answerEn, target, sortOrder, isActive}
+  termsFileName       String           @default("") // ملف الشروط والأحكام PDF المرفوع في الإعداد (اختياري)
+  termsFileMime       String           @default("")
+  termsFileSize       Int              @default(0)
+  termsFileContent    Bytes?           // محتوى ملف الشروط كما رُفع، بفحص صيغة من المحتوى
   issueCertificate    Boolean          @default(true) // Whether approving this service issues a printable PDF+QR certificate
   eligibilityRules    String           @default("{}") // JSON: ServiceEligibilityConfig (general rules + prerequisite services + ISIC/age/nationality params)
-  status              String           @default("PUBLISHED") // DRAFT | PUBLISHED
+  status              String           @default("DRAFT") // DRAFT | PUBLISHED — تُحفظ مسودة وتُطلق من شاشة الإطلاق
+  environment         String           @default("TEST") // TEST تجريبية | QUALITY جودة | PRODUCTION إطلاق/إنتاج
+  qualityChecklist    String           @default("{}") // JSON: إجراءات الجودة المؤكدة قبل الإطلاق
+  letterTemplate      String           @default("{}") // JSON: إعدادات قالب الخطاب (عنوان/متن بمتغيرات/موقّع/ختم/QR/ترقيم)
+  isTemplate          Boolean          @default(false) // قالب مرجعي لبدء خدمات جديدة، لا يظهر للمستفيدين
+  outputs             String           @default("[]") // JSON: مخرجات متعددة (نوع/قالب/ترقيم/مرحلة إصدار/صلاحية/تنبيه انتهاء)
+  scheduling          String           @default("{}") // JSON: إعدادات جدولة المواعيد (فترات/سعة/مرحلة/حجز مستفيد/تذكير)
+  appointments        Appointment[]
+  launchedAt          DateTime?        // وقت الإطلاق الفعلي
   version             Int              @default(1)
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
@@ -262,12 +276,21 @@ model ServiceRequest {
   paymentStatus       String?      // UNPAID | PAID
   paymentRef          String?      // Payment gateway / WSO2 verification reference
   paidAt              DateTime?
+  isTrial             Boolean          @default(false) // طلب تجريبي على خدمة مسودة
+  environment         String           @default("PRODUCTION") // بيئة الطلب: TEST | QUALITY | PRODUCTION
+  applicantUserId     String           @default("") // هوية المستفيد التجريبية المالكة للطلب
+  paymentReceiptNo    String?          // رقم إيصال الدفع المحاكى
+  paymentMethod       String?          // وسيلة الدفع المحاكاة
   certificateNumber   String?      @unique // e.g. MEWA-2026-123456
   certificateIssuedAt DateTime?
   certificateExpiresAt DateTime?
+  letterTemplateSnapshot String         @default("") // JSON: لقطة قالب الخطاب وبياناته وقت الإصدار
+  issuedOutputs       String           @default("[]") // JSON: مخرجات صادرة (رقم/نوع/مرحلة/إصدار/انتهاء/حالة/لقطة)
+  appointments        Appointment[]
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
   logs                RequestLog[]
+  attachments         RequestAttachment[]
 }
 
 model RequestLog {
@@ -326,6 +349,8 @@ model NotificationLog {
   requestId       String?
   requestNumber   String?
   audience        String   // BENEFICIARY | EMPLOYEE
+  recipientUserId String   @default("") // هوية تجريبية مستلمة في صندوق الإشعارات
+  environment     String   @default("PRODUCTION") // بيئة الطلب المرتبط
   recipientName   String
   recipientTarget String   // phone, email, or employee group/username
   channel         String   // IN_APP | SMS | EMAIL
@@ -359,4 +384,42 @@ model GeneralRule {
   sortOrder              Int      @default(0)
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
+}
+
+// مرفق مرفوع فعليًا (قرار أحمد 2026-12-22): المحتوى في قاعدة البيانات نفسها
+// بما يناسب البروتوتايب وPostgreSQL، بحد حجم معلن؛ الإنتاج يحتاج تخزين كائنات.
+model RequestAttachment {
+  id         String          @id @default(cuid())
+  requestId  String?
+  request    ServiceRequest? @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  fieldKey   String          @default("")
+  sectionId  String          @default("")
+  fileName   String
+  mimeType   String
+  size       Int
+  sha256     String          @default("")
+  content    Bytes
+  uploadedBy String          @default("")
+  createdAt  DateTime        @default(now())
+  deletedAt  DateTime?
+}
+
+// موعد محجوز مرتبط بمرحلة (اعتماد أحمد 2026-12-23): سعة ومنع تعارض خادميًا
+model Appointment {
+  id             String          @id @default(cuid())
+  serviceId      String
+  service        Service         @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  requestId      String?
+  request        ServiceRequest? @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  stageCode      String          @default("")
+  slotStart      DateTime
+  slotEnd        DateTime
+  status         String          @default("BOOKED") // BOOKED | CANCELLED
+  bookedBy       String          @default("")
+  bookedByRole   String          @default("") // EMPLOYEE | BENEFICIARY
+  reminderSentAt DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@index([serviceId, stageCode, slotStart, status])
 }

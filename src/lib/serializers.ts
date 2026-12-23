@@ -1,3 +1,7 @@
+import { normalizeQuality } from "./launch-checklist";
+import { normalizeLetterTemplate } from "./letter-template";
+import { effectiveServiceOutputs, parseIssuedOutputs, withEffectiveStatus } from "./service-outputs";
+import { effectiveEnvironment } from "./environments";
 import type { Service, ServiceRequest, RequestLog } from "@prisma/client";
 import type { ParsedRequest, ParsedService } from "./types";
 import { unpackFormSchema } from "./rules-engine";
@@ -82,11 +86,19 @@ export function serializeService(
     userGuideUrlEn: s.userGuideUrlEn ?? "",
     tagsEn: parseJsonArray<string>(s.tagsEn),
     serviceLanguage: s.serviceLanguage ?? "",
+    slaAgreementUrl: (s as { slaAgreementUrl?: string }).slaAgreementUrl ?? "",
     beneficiarySubTypes: s.beneficiarySubTypes ?? "",
     serviceSteps: normalizeServiceSteps(parseJsonArray(s.serviceSteps)),
     attachments,
     faqs: normalizeFaqs(parseJsonArray(s.faqs)),
     termsDetails,
+    termsFile: (s as { termsFileName?: string }).termsFileName
+      ? {
+          fileName: (s as { termsFileName?: string }).termsFileName as string,
+          mimeType: (s as { termsFileMime?: string }).termsFileMime || "application/pdf",
+          size: (s as { termsFileSize?: number }).termsFileSize || 0,
+        }
+      : null,
     formSchema: unpackedForm.steps,
     businessRules: unpackedForm.businessRules,
     workflowSteps: safeParse(s.workflowSteps, []),
@@ -99,6 +111,16 @@ export function serializeService(
     issueCertificate: s.issueCertificate ?? true,
     eligibilityRules: safeParse(s.eligibilityRules, { generalRules: [] }),
     status: s.status === "DRAFT" ? "DRAFT" : "PUBLISHED",
+    environment: effectiveEnvironment(s as { status: string; environment?: string }),
+    qualityChecklist: normalizeQuality(safeParse((s as { qualityChecklist?: string }).qualityChecklist || "{}", {})),
+    letterTemplate: normalizeLetterTemplate((s as { letterTemplate?: string }).letterTemplate),
+    outputs: effectiveServiceOutputs(
+      (s as { outputs?: string }).outputs,
+      (s as { letterTemplate?: string }).letterTemplate,
+      s.issueCertificate
+    ),
+    launchedAt: (s as { launchedAt?: Date | null }).launchedAt?.toISOString() ?? null,
+    isTemplate: (s as { isTemplate?: boolean }).isTemplate ?? false,
     version: s.version,
     createdAt: s.createdAt.toISOString(),
     updatedAt: s.updatedAt.toISOString(),
@@ -145,10 +167,17 @@ export function serializeRequest(
     paymentInvoiceNo: r.paymentInvoiceNo ?? null,
     paymentStatus: r.paymentStatus ?? null,
     paymentRef: r.paymentRef ?? null,
+    paymentReceiptNo: (r as { paymentReceiptNo?: string | null }).paymentReceiptNo ?? null,
+    paymentMethod: (r as { paymentMethod?: string | null }).paymentMethod ?? null,
+    environment: (r as { environment?: string }).environment || (r.isTrial ? "TEST" : "PRODUCTION"),
+    applicantUserId: (r as { applicantUserId?: string }).applicantUserId || "",
+    isTrial: Boolean(r.isTrial),
     paidAt: r.paidAt ? r.paidAt.toISOString() : null,
     certificateNumber: r.certificateNumber ?? null,
     certificateIssuedAt: r.certificateIssuedAt ? r.certificateIssuedAt.toISOString() : null,
     certificateExpiresAt: r.certificateExpiresAt ? r.certificateExpiresAt.toISOString() : null,
+    letterTemplateSnapshot: safeParse((r as { letterTemplateSnapshot?: string }).letterTemplateSnapshot || "", null),
+    issuedOutputs: parseIssuedOutputs((r as { issuedOutputs?: string }).issuedOutputs).map((o) => withEffectiveStatus(o)),
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
     logs: r.logs?.map((l) => ({
